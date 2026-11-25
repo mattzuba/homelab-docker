@@ -35,6 +35,8 @@ packages:
   - kpatch-dnf
   - kpatch-runtime
   - git
+  # 6.1 livepatch support ends early 2027; boot 6.12 from the start (default set in runcmd)
+  - kernel6.12
 
 write_files:
   # GSSAPI Auth is causing slowdowns on ssh login, disable it
@@ -43,42 +45,114 @@ write_files:
     content: |
       GSSAPIAuthentication no
 
+  # Post-upgrade maintenance: livepatch reboot, kpatch recovery, verified service restarts, health report
   - path: /usr/local/bin/check-reboot-livepatch.sh
     permissions: 0755
     content: |
       #!/bin/bash
+      # Post dnf-upgrade maintenance. Managed by homelab-docker user-data.yaml; do not edit by hand.
+      #   1. Reboot now if the kernel's live-patching window has expired
+      #   2. Recover kpatch if it tripped its start limit
+      #   3. Restart services running stale libraries (deferring the unsafe ones to the
+      #      weekly maintenance-reboot window) and VERIFY each one came back
+      #   4. Remove the old 6.1 kernel line once running 6.12
+      #   5. Report any failed units (journal at err priority + optional ntfy alert)
+      #
+      # Optional alerts: create /etc/homelab/notify.env (mode 0600) containing
+      #   NTFY_URL=https://ntfy.example/topic
+      #   NTFY_TOKEN=tk_...
       TAG="update-script"
-      
-      logger -t $TAG "Starting post-upgrade maintenance check."
+      STATE_DIR=/run/homelab
 
-      # 1. Check Kernel First: Is live-patching support no longer available?
-      # If the output indicates a reboot is needed, we exit immediately.
-      if dnf kernel-livepatch support | grep -q "Reboot into the latest kernel"; then
-          logger -t $TAG "CRITICAL: Live-patching window expired. Rebooting in 60s. Skipping service restarts."
+      log()    { logger -t "$TAG" -p "user.${2:-info}" -- "$1"; }
+      notify() {
+          [ -r /etc/homelab/notify.env ] || return 0
+          # shellcheck disable=SC1091
+          . /etc/homelab/notify.env
+          [ -n "${NTFY_URL:-}" ] || return 0
+          curl -fsS -m 15 -o /dev/null \
+              ${NTFY_TOKEN:+-H "Authorization: Bearer $NTFY_TOKEN"} \
+              -H "Title: $(hostname -s): $1" -H "Priority: high" -H "Tags: warning" \
+              --data-binary "$2" "$NTFY_URL" || log "ntfy notification failed" warning
+      }
+
+      log "Starting post-upgrade maintenance check."
+      mkdir -p "$STATE_DIR"
+
+      # 1. Live-patch window expired -> reboot now
+      if dnf kernel-livepatch support 2>/dev/null | grep -q "Reboot into the latest kernel"; then
+          log "Live-patching window expired for $(uname -r). Rebooting in 60s; skipping service restarts." crit
+          notify "rebooting" "Live-patching window expired for $(uname -r); rebooting in 60s."
           /usr/sbin/shutdown -r +1 "Kernel live-patching window expired"
           exit 0
       fi
+      log "Kernel $(uname -r) still has live-patch support. Checking userspace services..."
 
-      logger -t $TAG "Kernel $(uname -r) still has live-patch support. Checking userspace services..."
-
-      # 2. Restart services using outdated libraries
-      # This only runs if the reboot check above didn't trigger an exit.
-      SERVICES=$(/usr/bin/needs-restarting -s)
-      if [ -n "$SERVICES" ]; then
-          for SERVICE in $SERVICES; do
-              # Skip critical infra services to prevent session/bus drops
-              if [[ "$SERVICE" == "dbus.service" || "$SERVICE" == "systemd-logind.service" ]]; then
-                  logger -t $TAG "Skipping restart of protected service: $SERVICE"
-                  continue
-              fi
-              logger -t $TAG "Restarting service to apply updates: $SERVICE"
-              systemctl restart "$SERVICE"
-          done
-      else
-          logger -t $TAG "No userspace services require restarting."
+      # 2. kpatch recovery
+      if systemctl is-failed --quiet kpatch.service; then
+          log "kpatch.service is failed; resetting and restarting." warning
+          systemctl reset-failed kpatch.service
+          systemctl restart kpatch.service || log "kpatch.service restart failed" err
       fi
 
-      logger -t $TAG "Maintenance check complete."
+      # 3. Restart services using outdated libraries
+      # Unsafe to restart in place (session/bus/network drops, or every container restarts):
+      DEFER_RE='^(dbus|dbus-broker|systemd-logind|systemd-networkd|systemd-networkd-persistent-storage|docker|containerd)\.service$'
+      restart_failed=()
+      # Only accept unit names: needs-restarting prints e.g. "Waiting for process with pid N
+      # to finish." to stdout while another dnf holds the lock.
+      for svc in $(/usr/bin/needs-restarting -s 2>/dev/null | grep -E '^[[:alnum:]@:._\\-]+\.service$'); do
+          if [[ $svc =~ $DEFER_RE ]]; then
+              log "Deferring $svc to the next maintenance reboot."
+              echo "$svc" >> "$STATE_DIR/reboot-required"
+              continue
+          fi
+          log "Restarting $svc to apply updates."
+          if [[ $svc == auditd.service ]]; then
+              # auditd sets RefuseManualStop=yes; this is its supported restart path
+              /usr/libexec/initscripts/legacy-actions/auditd/restart >/dev/null 2>&1
+          else
+              systemctl restart "$svc"
+          fi
+          if ! systemctl is-active --quiet "$svc"; then
+              log "FAILED: $svc is not active after restart." err
+              restart_failed+=("$svc")
+          fi
+      done
+      [ -f "$STATE_DIR/reboot-required" ] && sort -u -o "$STATE_DIR/reboot-required" "$STATE_DIR/reboot-required"
+
+      # 4. Old kernel line cleanup (6.1 -> 6.12 migration)
+      if [[ $(uname -r) == 6.12.* ]] && rpm -q kernel >/dev/null 2>&1; then
+          log "Running $(uname -r); removing 6.1 kernel packages and their livepatches."
+          dnf remove -y kernel 'kernel-livepatch-6.1.*' >/dev/null 2>&1 || log "Removing 6.1 kernel packages failed" warning
+      fi
+
+      # 5. Health report
+      mapfile -t failed_units < <(systemctl list-units --state=failed --no-legend --plain | awk '{print $1}')
+      if [ ${#restart_failed[@]} -gt 0 ] || [ ${#failed_units[@]} -gt 0 ]; then
+          msg="Failed after upgrade: ${restart_failed[*]:-none}. Failed units: ${failed_units[*]:-none}."
+          log "$msg" err
+          notify "failed units" "$msg"
+      fi
+
+      log "Maintenance check complete."
+
+  # Weekly maintenance window: reboot only when updates require it
+  - path: /usr/local/bin/maintenance-reboot.sh
+    permissions: 0755
+    content: |
+      #!/bin/bash
+      # Managed by homelab-docker user-data.yaml. Reboots only if something requires it.
+      TAG="maintenance-reboot"
+      reasons=()
+      /usr/bin/needs-restarting -r >/dev/null 2>&1 || reasons+=("needs-restarting -r: kernel/core libraries updated")
+      [ -f /run/homelab/reboot-required ] && reasons+=("deferred services: $(tr '\n' ' ' < /run/homelab/reboot-required)")
+      if [ ${#reasons[@]} -eq 0 ]; then
+          logger -t "$TAG" "No reboot required."
+          exit 0
+      fi
+      logger -t "$TAG" -p user.notice "Rebooting for maintenance: ${reasons[*]}"
+      /usr/bin/systemctl reboot
 
   - path: /etc/systemd/system/dnf-upgrade.service
     content: |
@@ -91,9 +165,88 @@ write_files:
       # Ensure required tools are installed (dnf-utils provides needs-restarting)
       ExecStartPre=/usr/bin/dnf install -y dnf-utils binutils
       ExecStart=/usr/bin/dnf upgrade --assumeyes --releasever=latest
-      # Execute the optimized reboot-first logic
+      # Reboot-if-required / restart stale services / health check
       ExecStartPost=/usr/local/bin/check-reboot-livepatch.sh
+      # --releasever=latest leaves a new metadata cache dir every run; don't let it pile up
+      ExecStartPost=/usr/bin/dnf clean all
 
+  - path: /etc/systemd/system/maintenance-reboot.service
+    content: |
+      [Unit]
+      Description=Reboot if updates require it (kernel, core libraries, deferred services)
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/bin/maintenance-reboot.sh
+
+  - path: /etc/systemd/system/maintenance-reboot.timer
+    content: |
+      [Unit]
+      Description=Weekly maintenance reboot window (only reboots when required)
+
+      [Timer]
+      OnCalendar=Sun *-*-* 03:30:00
+      RandomizedDelaySec=30m
+
+      [Install]
+      WantedBy=timers.target
+
+  # Watchtower can't remove its own old images; prune dangling images/build cache weekly
+  - path: /etc/systemd/system/docker-prune.service
+    content: |
+      [Unit]
+      Description=Prune dangling Docker images and build cache
+      ConditionPathExists=/usr/bin/docker
+      After=docker.service
+      Requires=docker.service
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/bin/docker image prune --force
+      ExecStart=/usr/bin/docker builder prune --force
+
+  - path: /etc/systemd/system/docker-prune.timer
+    content: |
+      [Unit]
+      Description=Weekly Docker image/build-cache prune
+
+      [Timer]
+      OnCalendar=Sun *-*-* 04:30:00
+      RandomizedDelaySec=30m
+      Persistent=true
+
+      [Install]
+      WantedBy=timers.target
+
+  # chronyd fails on any restart without this (Amazon drop-in uses ln -s without -f)
+  - path: /etc/systemd/system/chronyd.service.d/zz-idempotent-sources.conf
+    content: |
+      # Amazon's default-sources.conf uses "ln -s" without -f, so any chronyd restart
+      # without a reboot fails ("File exists"). Named zz- so it sorts after that drop-in.
+      [Service]
+      ExecStartPre=
+      ExecStartPre=/usr/bin/mkdir -p /run/chrony.d
+      ExecStartPre=/bin/sh -c "[ -f /run/chrony.d/.configured ] || ln -sfn /usr/share/chrony/ntp-pool.sources /run/chrony.d/ntp-pool.sources"
+
+  - path: /etc/systemd/system/kpatch.service.d/50-start-limit.conf
+    content: |
+      # One dnf transaction can install several kernel-livepatch packages, each restarting
+      # kpatch, which trips the default start limit and leaves the unit failed.
+      [Unit]
+      StartLimitIntervalSec=0
+
+  # Cap the journal
+  - path: /etc/systemd/journald.conf.d/50-size.conf
+    content: |
+      [Journal]
+      SystemMaxUse=500M
+
+  # Keep containers running when dockerd restarts (e.g. docker-ce upgrades)
+  - path: /etc/docker/daemon.json
+    content: |
+      {
+        "live-restore": true
+      }
   - path: /etc/systemd/system/dnf-upgrade.timer
     content: |
       [Unit]
@@ -157,6 +310,14 @@ runcmd:
   - sed -i 's/nist"/nist -x jitter"/g' /etc/sysconfig/rngd
   - systemctl restart rngd
 
+  # Boot the 6.12 kernel line (installed via packages); the post-upgrade script
+  # removes the AMI's 6.1 kernel once 6.12 is running
+  - |
+    grubby --set-default "/boot/vmlinuz-$(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel6.12 | sort -V | tail -1)"
+
+  # Keep only 2 kernels (running + newest)
+  - sed -i 's/^installonly_limit=.*/installonly_limit=2/' /etc/dnf/dnf.conf
+
   # Setting up Live Patching
   - dnf kernel-livepatch -y auto
 
@@ -174,6 +335,8 @@ runcmd:
   - systemctl enable kpatch
   - systemctl enable dnf-upgrade.timer
   - systemctl enable acme.timer
+  - systemctl enable maintenance-reboot.timer
+  - systemctl enable docker-prune.timer
 
   # Disable cloud-init
   - touch /etc/cloud/cloud-init.disabled
