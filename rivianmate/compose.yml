@@ -1,0 +1,52 @@
+include:
+  - path: ../common/cloudflare/compose.yaml
+  - path: ../common/watchtower/compose.yaml
+
+services:
+  # Node app (web UI + API on :4000, Rivian data collector). All state lives in
+  # Postgres. No host port is published; cloudflared reaches it over the
+  # default network. The image ships its own healthcheck (GET /api/status).
+  rivianmate:
+    image: mitchvitale/rivianmate:latest
+    restart: unless-stopped
+    hostname: rivianmate.${HOSTNAME:?Set the HOSTNAME .env variable}
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://rivianmate:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/rivianmate
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - default
+      - internal
+    labels:
+      - com.centurylinklabs.watchtower.scope=${HOSTNAME}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: rivianmate
+      POSTGRES_USER: rivianmate
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    networks:
+      - internal
+    volumes:
+      - rivianmate-pg:/var/lib/postgresql
+    labels:
+      - com.centurylinklabs.watchtower.scope=${HOSTNAME}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rivianmate -d rivianmate"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  rivianmate-pg:
+
+networks:
+  # Postgres is only reachable from the app, with no route out.
+  internal:
+    internal: true
