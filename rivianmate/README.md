@@ -2,7 +2,7 @@
 
 This is a Docker Compose setup for [RivianMate](https://github.com/blike/rivianmate) with a locally configured Cloudflared tunnel. Also includes Watchtower.
 
-The stack is the app (web UI, API and Rivian data collector in one Node container) and Postgres 18. Nothing is published on the host; cloudflared reaches the app at `rivianmate:4000` over the Docker network.
+The stack is the app (web UI, API and Rivian data collector in one Node container), Postgres 18, and an [Apprise API](https://github.com/caronc/apprise-api) container that relays notifications to ntfy. Nothing is published on the host; cloudflared reaches the app at `rivianmate:4000` over the Docker network.
 
 ## Prereqs
 
@@ -20,6 +20,23 @@ The stack is the app (web UI, API and Rivian data collector in one Node containe
 6. Run `docker compose run --rm cloudflared-route` to create your DNS route to your tunnel
 7. Run `docker compose up -d`. Database migrations run on startup
 8. Visit https://rivianmate.your.tld/ and follow the setup wizard: set the app password (unless `APP_PASSWORD` is set in `.env`), then sign in to your Rivian account and enter the verification code Rivian sends you
+
+### Notifications via ntfy
+
+RivianMate can't talk to ntfy directly, but it can POST to an Apprise API endpoint. The `apprise` service stores the ntfy URL under the key `rivianmate`, and RivianMate is pointed at that key.
+
+1. On the ntfy server, create a publish-only user and token for the topic (run inside the ntfy container):
+   ```sh
+   NTFY_PASSWORD=$(openssl rand -hex 32) ntfy user add rivianmate
+   ntfy access rivianmate rivian write-only
+   ntfy token add --label=rivianmate-apprise rivianmate
+   ```
+2. Save the ntfy URL in Apprise (the token never goes into git):
+   ```sh
+   docker compose exec apprise curl -fsS -X POST -d 'urls=ntfys://tk_TOKEN@ntfy.your.tld/rivian' http://localhost:8000/add/rivianmate
+   docker compose exec apprise curl -fsS -X POST -d 'title=Test&body=Hello from Apprise' http://localhost:8000/notify/rivianmate
+   ```
+3. In RivianMate, Settings > Notifications: turn notifications on, add an **Apprise** destination with URL `http://apprise:8000/notify/rivianmate`, choose your events, and send a test.
 
 ## Notes
 

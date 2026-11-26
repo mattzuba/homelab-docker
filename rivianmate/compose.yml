@@ -24,6 +24,27 @@ services:
       postgres:
         condition: service_healthy
 
+  # Apprise API, which relays RivianMate's notifications to ntfy. RivianMate
+  # POSTs to http://apprise:8000/notify/rivianmate, and the ntfy URL is saved
+  # under that key in the apprise-config volume (see README). Not published on
+  # the host or the tunnel; it sits on the default network to reach ntfy.
+  apprise:
+    image: caronc/apprise:latest
+    restart: unless-stopped
+    environment:
+      APPRISE_STATEFUL_MODE: simple
+      APPRISE_WORKER_COUNT: 1
+      TZ: ${TZ:-UTC}
+    volumes:
+      - apprise-config:/config
+    labels:
+      - com.centurylinklabs.watchtower.scope=${HOSTNAME}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:8000/status"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
   postgres:
     image: postgres:18-alpine
     restart: unless-stopped
@@ -45,6 +66,7 @@ services:
 
 volumes:
   rivianmate-pg:
+  apprise-config:
 
 networks:
   # Postgres is only reachable from the app, with no route out.
