@@ -35,8 +35,8 @@ packages:
   - kpatch-dnf
   - kpatch-runtime
   - git
-  # 6.1 livepatch support ends early 2027; boot 6.12 from the start (default set in runcmd)
-  - kernel6.12
+  # kernel6.12 is installed in runcmd: it isn't in the template image's pinned release
+  # repo, and one missing package here makes cloud-init install none of them
 
 write_files:
   # GSSAPI Auth is causing slowdowns on ssh login, disable it
@@ -93,6 +93,19 @@ write_files:
           log "kpatch.service is failed; resetting and restarting." warning
           systemctl reset-failed kpatch.service
           systemctl restart kpatch.service || log "kpatch.service restart failed" err
+      fi
+
+      # 2b. Make sure the running kernel is subscribed to live patches. The plugin only adds
+      # kernel-livepatch-<ver> when a kernel is installed while "auto" is already on, and
+      # without it no patches ever arrive for that kernel. Fails quietly if AWS hasn't
+      # published the package for a brand-new kernel yet; retried every night.
+      lp="kernel-livepatch-$(uname -r | sed 's/\.amzn2023.*//')"
+      if ! rpm -q "$lp" >/dev/null 2>&1; then
+          if dnf install -y "$lp" >/dev/null 2>&1; then
+              log "Installed $lp (live-patch subscription for the running kernel)."
+          else
+              log "$lp not available yet; will retry next run." warning
+          fi
       fi
 
       # 3. Restart services using outdated libraries
@@ -310,16 +323,19 @@ runcmd:
   - sed -i 's/nist"/nist -x jitter"/g' /etc/sysconfig/rngd
   - systemctl restart rngd
 
-  # Boot the 6.12 kernel line (installed via packages); the post-upgrade script
-  # removes the AMI's 6.1 kernel once 6.12 is running
+  # Setting up Live Patching. Must come before installing kernel6.12: the plugin
+  # only adds a kernel's livepatch package when that kernel is installed
+  - dnf kernel-livepatch -y auto
+
+  # Boot the 6.12 kernel line (6.1 livepatch support ends early 2027). Needs
+  # --releasever=latest: the template's pinned release may predate kernel6.12.
+  # The post-upgrade script removes the 6.1 kernel once 6.12 is running.
+  - dnf install -y --releasever=latest kernel6.12
   - |
     grubby --set-default "/boot/vmlinuz-$(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel6.12 | sort -V | tail -1)"
 
   # Keep only 2 kernels (running + newest)
   - sed -i 's/^installonly_limit=.*/installonly_limit=2/' /etc/dnf/dnf.conf
-
-  # Setting up Live Patching
-  - dnf kernel-livepatch -y auto
 
   # Remove stuff not needed
   - dnf remove -y amazon-ssm-agent
