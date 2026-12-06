@@ -20,6 +20,11 @@ services:
       - caddy_data:/data
     environment:
       CLOUDFLARE_API_TOKEN: ${CF_Token}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   caddy-base:
     image: caddy:latest
@@ -31,7 +36,10 @@ services:
 
   frigate:
     privileged: true # this may not be necessary for all setups
-    image: ghcr.io/blakeblackshear/frigate:stable
+    # Pinned: watchtower auto-pulling :stable jumped 0.17 -> 0.18 and broke Tapo playback.
+    # Watchtower is monitor-only for this container (notifies of new images, never updates).
+    # Bump this tag by hand after reading the release notes.
+    image: ghcr.io/blakeblackshear/frigate:0.18.3-tensorrt
     environment:
       FRIGATE_MQTT_USER: "${FRIGATE_MQTT_USER}"
       FRIGATE_MQTT_PASSWORD: "${FRIGATE_MQTT_PASSWORD}"
@@ -40,8 +48,9 @@ services:
       FRIGATE_TAPO_RTSP_USERNAME: "${FRIGATE_TAPO_RTSP_USERNAME}"
       FRIGATE_TAPO_RTSP_PASSWORD: "${FRIGATE_TAPO_RTSP_PASSWORD}"
     restart: unless-stopped
-    shm_size: "256mb" # update for your cameras based on calculation above
+    shm_size: "1024mb" # update for your cameras based on calculation above
     devices:
+      - /dev/dri:/dev/dri
       - /dev/bus/usb:/dev/bus/usb
     deploy:
       resources:
@@ -67,6 +76,12 @@ services:
       - "8555:8555/udp" # WebRTC over udp
     labels:
       - com.centurylinklabs.watchtower.scope=${HOSTNAME}
+      - com.centurylinklabs.watchtower.monitor-only=true
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
 
 volumes:
   frigate_config:

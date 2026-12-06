@@ -1,17 +1,24 @@
+version: 0.18-0
+
 mqtt:
-  host: mqtt.ha.zuba.dev
-  user: "{FRIGATE_MQTT_USER}"
-  password: "{FRIGATE_MQTT_PASSWORD}"
+  host: mqtt.zuba.dev
+  user: '{FRIGATE_MQTT_USER}'
+  password: '{FRIGATE_MQTT_PASSWORD}'
 
 record:
-  enabled: True
-  retain:
+  enabled: true
+  continuous:
+    days: 3
+  motion:
     days: 7
-    mode: all
-  events:
+  alerts:
     retain:
-      default: 30
-      mode: motion
+      days: 30
+      mode: all
+  detections:
+    retain:
+      days: 30
+      mode: all
 
 snapshots:
   enabled: true
@@ -20,27 +27,40 @@ snapshots:
   timestamp: false
   retain:
     default: 10
-    mode: all
 
 objects:
   # Optional: list of objects to track from labelmap.txt (default: shown below)
   track:
     - person
+  filters:
+    person:
+      min_area: 1500
+      min_score: 0.5
+      threshold: 0.7
 
 detectors:
   coral:
     type: edgetpu
     device: usb
 
+detect:
+  enabled: true
+  fps: 5
+
 ffmpeg:
   hwaccel_args: preset-nvidia-h264
+  input_args: preset-rtsp-restream
+  output_args:
+    # Tapo cameras emit a malformed SEI NAL (type 764) that browsers refuse to decode; strip SEI on record
+    record: -f segment -segment_time 10 -segment_format mp4 -reset_timestamps 1 -strftime 1 -c:v copy -bsf:v filter_units=remove_types=6 -c:a aac
 
 go2rtc:
   streams:
-    garage-east:
-      - rtsp://{FRIGATE_REOLINK_RTSP_USERNAME}:{FRIGATE_REOLINK_RTSP_PASSWORD}@10.0.30.10/h264Preview_01_main
-    garage-east-sub:
-      - rtsp://{FRIGATE_REOLINK_RTSP_USERNAME}:{FRIGATE_REOLINK_RTSP_PASSWORD}@10.0.30.10/h264Preview_01_sub
+    #garage-east:
+      # Use RTMP instead of HTTP-FLV for older RLC-410 hardware
+      #- rtmp://10.0.30.10/bcs/channel0_main.bcs?channel=0&stream=0&user={FRIGATE_REOLINK_RTSP_USERNAME}&password={FRIGATE_REOLINK_RTSP_PASSWORD}
+    #garage-east-sub:
+      #- rtmp://10.0.30.10/bcs/channel0_ext.bcs?channel=0&stream=0&user={FRIGATE_REOLINK_RTSP_USERNAME}&password={FRIGATE_REOLINK_RTSP_PASSWORD}
     doorbell:
       - rtsp://{FRIGATE_TAPO_RTSP_USERNAME}:{FRIGATE_TAPO_RTSP_PASSWORD}@10.0.30.20/stream1
     doorbell-sub:
@@ -49,32 +69,43 @@ go2rtc:
       - rtsp://{FRIGATE_TAPO_RTSP_USERNAME}:{FRIGATE_TAPO_RTSP_PASSWORD}@10.0.30.21/stream1
     patio-sub:
       - rtsp://{FRIGATE_TAPO_RTSP_USERNAME}:{FRIGATE_TAPO_RTSP_PASSWORD}@10.0.30.21/stream2
+    garage:
+      - rtsp://{FRIGATE_TAPO_RTSP_USERNAME}:{FRIGATE_TAPO_RTSP_PASSWORD}@10.0.30.22/stream1
+    garage-sub:
+      - rtsp://{FRIGATE_TAPO_RTSP_USERNAME}:{FRIGATE_TAPO_RTSP_PASSWORD}@10.0.30.22/stream2
   webrtc:
     candidates:
-      - 10.0.30.212:8555
+      - 10.0.30.2:8555
+      - 10.0.30.100:8555
       - stun:8555
 
 cameras:
-  garage-east:
-    objects:
-      track:
-        - car
-    ffmpeg:
-      inputs:
-        - path: rtsp://127.0.0.1:8554/garage-east
-          roles:
-            - record
-        - path: rtsp://127.0.0.1:8554/garage-east-sub
-          roles:
-            - audio
-            - detect
-    detect:
-      enabled: False
+  #garage-east:
+  #  enabled: false
+  #  objects:
+  #    track:
+  #      - person
+  #  ffmpeg:
+  #    inputs:
+  #      - path: rtsp://127.0.0.1:8554/garage-east
+  #        roles:
+  #          - record
+  #      - path: rtsp://127.0.0.1:8554/garage-east-sub
+  #        roles:
+  #          - audio
+  #          - detect
+  #  detect:
+  #    enabled: true
+  #    fps: 5
 
+  #  motion:
+  #    mask:
+  #      - 0.002,0.944,0.296,0.938,0.297,0.986,0.002,0.986
+  #      - 0,0.267,0.127,0.12,0.137,0,0,0
+  #    threshold: 43
+  #    contour_area: 30
+  #    improve_contrast: true
   doorbell:
-    motion:
-      mask:
-        - 2286,1547,1890,1379,1420,899,982,893,948,0,2034,0
     objects:
       track:
         - person
@@ -86,11 +117,22 @@ cameras:
         - path: rtsp://127.0.0.1:8554/doorbell-sub
           roles:
             - detect
-            - audio
     detect:
-      enabled: True
+      width: 1280
+      height: 960
+    motion:
+      mask:
 
+        motion_mask_1:
+          friendly_name: Motion Mask 1
+          enabled: true
+          coordinates: 0.146,0.049,0.5,0.048,0.501,0.082,0.146,0.083
   patio:
+    onvif:
+      host: 10.0.30.21
+      port: 2020
+      user: '{FRIGATE_TAPO_RTSP_USERNAME}'
+      password: '{FRIGATE_TAPO_RTSP_PASSWORD}'
     objects:
       track:
         - person
@@ -102,6 +144,75 @@ cameras:
         - path: rtsp://127.0.0.1:8554/patio-sub
           roles:
             - detect
-            - audio
     detect:
-      enabled: True
+      width: 640
+      height: 360
+    motion:
+      mask:
+
+        motion_mask_1:
+          friendly_name: Motion Mask 1
+          enabled: true
+          coordinates: 0,0.001,0.358,0,0.358,0.048,0.001,0.053
+  garage:
+    objects:
+      track:
+        - person
+    ffmpeg:
+      inputs:
+        - path: rtsp://127.0.0.1:8554/garage
+          roles:
+            - record
+        - path: rtsp://127.0.0.1:8554/garage-sub
+          roles:
+            - detect
+    detect:
+      width: 640
+      height: 360
+    motion:
+      mask:
+
+        motion_mask_1:
+          friendly_name: Motion Mask 1
+          enabled: true
+          coordinates: 0,0.046,0.357,0.046,0.357,0.001,0,0
+semantic_search:
+  enabled: true
+  model_size: large
+  device: cuda
+
+face_recognition:
+  enabled: true
+  model_size: large
+  device: cuda
+
+lpr:
+  enabled: false
+  device: cuda
+
+classification:
+  bird:
+    enabled: false
+
+  custom:
+    Garage Door:
+      enabled: true
+      name: Garage Door
+      threshold: 0.8
+      state_config:
+        cameras:
+          garage:
+            crop:
+              - 0.5127920818987722
+              - 0
+              - 0.7770244828575024
+              - 0.469746490593298
+        motion: true
+
+model:
+  model_type: yolo-generic
+  width: 320 # <--- should match the imgsize of the model, typically 320
+  height: 320 # <--- should match the imgsize of the model, typically 320
+  path: /config/model_cache/yolov9-s-relu6-best_320_int8_edgetpu.tflite
+  labelmap_path: /config/labels-coco17.txt
+
