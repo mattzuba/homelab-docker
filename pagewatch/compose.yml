@@ -1,0 +1,47 @@
+include:
+  - path: ../common/watchtower/compose.yaml
+
+services:
+  # One small Python process (standard library only) that fetches the signed-in
+  # Rivian account page every few hours and tells ntfy when the watched tile
+  # shows up. No web UI and no published ports; it only makes outbound HTTPS
+  # requests. The script is mounted from this directory, so `git pull` followed
+  # by `docker compose restart pagewatch` picks up changes.
+  pagewatch:
+    image: python:3-alpine
+    restart: unless-stopped
+    hostname: pagewatch.${HOSTNAME:?Set the HOSTNAME .env variable}
+    command: ["python", "-u", "/app/pagewatch.py"]
+    environment:
+      RIVIAN_EMAIL: ${RIVIAN_EMAIL:?Set RIVIAN_EMAIL in .env}
+      RIVIAN_PASSWORD: ${RIVIAN_PASSWORD:?Set RIVIAN_PASSWORD in .env}
+      RIVIAN_TOTP_SECRET: ${RIVIAN_TOTP_SECRET:?Set RIVIAN_TOTP_SECRET in .env}
+      NTFY_URL: ${NTFY_URL:?Set NTFY_URL in .env}
+      NTFY_TOPIC: ${NTFY_TOPIC:-rivian}
+      NTFY_TOKEN: ${NTFY_TOKEN:?Set NTFY_TOKEN in .env}
+      CHECK_INTERVAL_HOURS: ${CHECK_INTERVAL_HOURS:-3}
+      WATCH_PATTERN: ${WATCH_PATTERN:-Autonomy Early Access}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ./pagewatch.py:/app/pagewatch.py:ro
+      # Session token and the last-seen tiles, so a restart neither signs in
+      # again nor repeats old notifications.
+      - pagewatch-state:/state
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    labels:
+      - com.centurylinklabs.watchtower.scope=${HOSTNAME}
+    healthcheck:
+      test: ["CMD", "python", "/app/pagewatch.py", "--healthy"]
+      interval: 5m
+      timeout: 10s
+      retries: 1
+      start_period: 2m
+
+volumes:
+  pagewatch-state:
