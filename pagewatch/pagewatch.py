@@ -101,6 +101,8 @@ def notify(title, message, priority=3, tags="", dry_run=False):
         url = f"{setting('NTFY_URL').rstrip('/')}/{os.environ.get('NTFY_TOPIC', 'rivian')}"
         headers = {
             "Authorization": f"Bearer {setting('NTFY_TOKEN')}",
+            # Cloudflare answers urllib's default User-Agent with 403 (error 1010)
+            "User-Agent": "pagewatch/1.0",
             "Title": title,
             "Priority": str(priority),
             "Click": ACCOUNT_URL,
