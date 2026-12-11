@@ -33,6 +33,7 @@ The stack is one `python:3-alpine` container running `pagewatch.py` (standard li
 | Three checks in a row fail (sign-in refused, page layout changed, network) | high |
 | Checks work again after that | low |
 | First successful check | low |
+| Every later check that does not find the watched text (a heartbeat: if these stop, the watcher has) | low |
 
 ## Notes
 

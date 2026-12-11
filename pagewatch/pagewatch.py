@@ -290,6 +290,13 @@ def check(state, dry_run=False):
             notify("Rivian: account tiles changed", " ".join(changes), tags="card_index_dividers", dry_run=dry_run)
     state["tiles"] = tiles
 
+    if not found and previous is not None:
+        # a quiet heartbeat, so silence means the watcher has stopped rather than "nothing yet"
+        notify("pagewatch: not there yet",
+               f'"{PATTERN}" is not on the account page. Tiles: ' + ", ".join(tiles)
+               + f". Next check in about {INTERVAL / 3600:g} h.",
+               priority=2, tags="hourglass_flowing_sand", dry_run=dry_run)
+
 
 def run_check(state, dry_run=False):
     """One check with failure accounting. Returns True when the check worked."""
