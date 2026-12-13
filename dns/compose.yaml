@@ -12,13 +12,8 @@ services:
       - "80:80/tcp"
       - "443:443/tcp"
       - "443:443/udp"
-      - "3000:3000/tcp"
       - "853:853/tcp"
       - "853:853/udp"
-      - "784:784/udp"
-      - "8853:8853/udp"
-      - "5443:5443/tcp"
-      - "5443:5443/udp"
     volumes:
       - adguard_work:/opt/adguardhome/work
       - adguard_conf:/opt/adguardhome/conf
@@ -47,7 +42,7 @@ services:
   redis:
     image: redis:alpine
     restart: unless-stopped
-    command: '--dir /usr/local/unbound/cachedb.d --unixsocket /usr/local/unbound/cachedb.d/redis.sock --unixsocketperm 777 --appendonly yes --appendfsync everysec'
+    command: '--dir /usr/local/unbound/cachedb.d --unixsocket /usr/local/unbound/cachedb.d/redis.sock --unixsocketperm 777 --appendonly yes --appendfsync everysec --maxmemory 64mb --maxmemory-policy allkeys-lru'
     volumes_from:
       - redis-socket:rw
     labels:
@@ -60,20 +55,6 @@ services:
     volumes:
       - cachedb:/usr/local/unbound/cachedb.d
 
-  metrics-exporter:
-    image: ghcr.io/henrywhitaker3/adguard-exporter:latest
-    restart: unless-stopped
-    hostname: metrics-exporter.${HOSTNAME:?Set the HOSTNAME .env variable}
-    ports:
-      - "9618:9618"
-    environment:
-      - ADGUARD_SERVERS=https://dns.zuba.dev
-      - ADGUARD_USERNAMES=administrator
-      - ADGUARD_PASSWORDS=${ADGUARD_PASSWORDS}
-      - INTERVAL=15s
-    labels:
-      - com.centurylinklabs.watchtower.scope=${HOSTNAME}
-    
 volumes:
   acme_certs:
   adguard_work:

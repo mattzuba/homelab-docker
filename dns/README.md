@@ -1,6 +1,6 @@
 ## Intro
 
-This is a Docker Compose setup that uses AdGuard Home, unbound, a metrics exporter and Watchtower
+This is a Docker Compose setup that uses AdGuard Home, unbound (with a Redis-backed cache) and Watchtower
 
 ## Instructions
 
