@@ -43,6 +43,11 @@ services:
       FORGEJO__service__DISABLE_REGISTRATION: false
       FORGEJO__service__ALLOW_ONLY_EXTERNAL_REGISTRATION: true
       FORGEJO__oauth2_client__ENABLE_AUTO_REGISTRATION: true
+      # Sign-in is Pocket ID only too: no username/password form (password
+      # posts get 403), and no account passwords over HTTP Basic for the API or
+      # git over HTTPS. Personal access tokens still work there.
+      FORGEJO__service__ENABLE_INTERNAL_SIGNIN: false
+      FORGEJO__service__ENABLE_BASIC_AUTHENTICATION: false
       FORGEJO__openid__ENABLE_OPENID_SIGNIN: false
       FORGEJO__openid__ENABLE_OPENID_SIGNUP: false
       # Nothing is visible without signing in, and new repos start private.

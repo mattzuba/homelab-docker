@@ -9,7 +9,7 @@ The stack is Forgejo (rootless image, LTS major 15) and Postgres 18. Nothing is 
 | `forgejo.your.tld` (`HOSTNAME`) | `http://forgejo:3000` | Web UI, API, git over HTTPS, LFS |
 | `forgejo-ssh.your.tld` (`FORGEJO_SSH_HOST`) | `ssh://forgejo:2222` | git over SSH, via `cloudflared access ssh` on the client |
 
-Sign-in is Pocket ID only. Local sign-up is off, and accounts are created on a user's first OIDC sign-in. Nothing is visible without signing in, and new repos are private by default (see `compose.yml` to change either).
+Sign-in is Pocket ID only. Local sign-up and the username/password sign-in form are both off, account passwords are refused over HTTP Basic, and accounts are created on a user's first OIDC sign-in. Git over HTTPS and the API take a personal access token (Settings > Applications) as the password. Nothing is visible without signing in, and new repos are private by default (see `compose.yml` to change either).
 
 ## Prereqs
 
@@ -46,7 +46,16 @@ Sign-in is Pocket ID only. Local sign-up is off, and accounts are created on a u
    ```
 3. Visit https://forgejo.your.tld/ and sign in with Pocket ID. Members of `forgejo_admins` become site admins at each sign-in.
 
-If Pocket ID is ever unavailable, make a local break-glass admin (`docker compose exec forgejo forgejo admin user create --admin --username NAME --email EMAIL --random-password`) and keep the printed password in Vaultwarden.
+If Pocket ID is ever unavailable, administer from the host with `docker compose exec forgejo forgejo admin ...` (users, auth sources, regenerating hooks). If you need the web UI, turn the password form back on temporarily in a `compose.override.yaml` (git ignores it), then delete the file and run `docker compose up -d` again when done:
+
+```yaml
+services:
+  forgejo:
+    environment:
+      FORGEJO__service__ENABLE_INTERNAL_SIGNIN: true
+```
+
+A local account to sign in with: `docker compose exec forgejo forgejo admin user create --admin --username NAME --email EMAIL --random-password`.
 
 ### Git over SSH
 
@@ -72,5 +81,5 @@ Clone with the SSH URL Forgejo shows, e.g. `git clone git@forgejo-ssh.your.tld:o
   ```
 * The image is pinned to `15-rootless`, the current LTS (supported until about mid-2027). Watchtower applies its point releases. A major upgrade runs one-way database migrations and can't be rolled back without a backup, so take one, read the release notes, then bump the tag by hand. Upstream supports jumping from one LTS to the next.
 * Postgres (`18-alpine`) is only updated within major 18; a major upgrade needs a dump and restore.
-* Mail is off, so there are no password resets or email notifications. Accounts come from Pocket ID, so password resets aren't needed. To add mail, set `FORGEJO__mailer__*` in `compose.yml`.
+* Mail is off, so there are no password resets or email notifications. Accounts come from Pocket ID and local passwords aren't accepted, so password resets aren't needed. To add mail, set `FORGEJO__mailer__*` in `compose.yml`.
 * Forgejo Actions are enabled but do nothing until a runner is registered. A runner executes untrusted workflow code, so it belongs on its own VM rather than this one.
