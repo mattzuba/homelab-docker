@@ -1,0 +1,101 @@
+include:
+  - path: ../common/cloudflare/compose.yaml
+  - path: ../common/watchtower/compose.yaml
+
+services:
+  # Forgejo, rootless image: runs as uid 1000 and serves git over SSH from its
+  # built-in server on :2222 and the web UI on :3000. No host port is
+  # published; cloudflared reaches both over the default network (see
+  # cloudflared.example.yaml). Everything else (app.ini, repositories, LFS,
+  # the SSH host key) lives in the forgejo-data volume.
+  #
+  # The tag is pinned to the LTS major: Watchtower applies its point releases,
+  # but a major upgrade runs one-way database migrations, so take a backup and
+  # bump the tag by hand (see README).
+  forgejo:
+    image: codeberg.org/forgejo/forgejo:15-rootless
+    restart: unless-stopped
+    hostname: forgejo.${HOSTNAME:?Set the HOSTNAME .env variable}
+    environment:
+      TZ: ${TZ:-UTC}
+      # FORGEJO__<section>__<KEY> settings are written into app.ini on every
+      # start, so this file stays the source of truth for them.
+      FORGEJO__database__DB_TYPE: postgres
+      FORGEJO__database__HOST: postgres:5432
+      FORGEJO__database__NAME: forgejo
+      FORGEJO__database__USER: forgejo
+      FORGEJO__database__PASSWD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      FORGEJO__server__DOMAIN: ${HOSTNAME}
+      FORGEJO__server__ROOT_URL: https://${HOSTNAME}/
+      # Clone URLs show git@<SSH host>:owner/repo.git. Clients reach it through
+      # `cloudflared access ssh`, so the advertised port is 22 while the
+      # container listens on 2222.
+      FORGEJO__server__SSH_DOMAIN: ${FORGEJO_SSH_HOST:?Set FORGEJO_SSH_HOST in .env}
+      FORGEJO__server__SSH_PORT: 22
+      FORGEJO__server__SSH_LISTEN_PORT: 2222
+      FORGEJO__server__LFS_START_SERVER: true
+      # A set SECRET_KEY plus INSTALL_LOCK skips the web installer. Forgejo
+      # then generates INTERNAL_TOKEN and the JWT secrets into app.ini itself.
+      FORGEJO__security__INSTALL_LOCK: true
+      FORGEJO__security__SECRET_KEY: ${FORGEJO_SECRET_KEY:?Set FORGEJO_SECRET_KEY in .env}
+      # Accounts come from Pocket ID only: no local sign-up form, and new users
+      # are created on their first OIDC sign-in.
+      FORGEJO__service__DISABLE_REGISTRATION: false
+      FORGEJO__service__ALLOW_ONLY_EXTERNAL_REGISTRATION: true
+      FORGEJO__oauth2_client__ENABLE_AUTO_REGISTRATION: true
+      FORGEJO__openid__ENABLE_OPENID_SIGNIN: false
+      FORGEJO__openid__ENABLE_OPENID_SIGNUP: false
+      # Nothing is visible without signing in, and new repos start private.
+      # Set REQUIRE_SIGNIN_VIEW to false to serve public repos anonymously.
+      FORGEJO__service__REQUIRE_SIGNIN_VIEW: true
+      FORGEJO__repository__DEFAULT_PRIVATE: private
+      FORGEJO__session__COOKIE_SECURE: true
+      FORGEJO__mailer__ENABLED: false
+    volumes:
+      - forgejo-data:/var/lib/gitea
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - default
+      - internal
+    labels:
+      - com.centurylinklabs.watchtower.scope=${HOSTNAME}
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://localhost:3000/api/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: forgejo
+      POSTGRES_USER: forgejo
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    networks:
+      - internal
+    volumes:
+      - forgejo-pg:/var/lib/postgresql
+    labels:
+      - com.centurylinklabs.watchtower.scope=${HOSTNAME}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U forgejo -d forgejo"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  forgejo-data:
+  forgejo-pg:
+
+networks:
+  # Postgres is only reachable from Forgejo, with no route out.
+  internal:
+    internal: true
