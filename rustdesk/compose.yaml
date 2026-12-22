@@ -5,7 +5,7 @@ services:
   hbbs:
     container_name: hbbs
     image: rustdesk/rustdesk-server:latest
-    command: hbbs
+    command: hbbs -k _
     volumes:
       - rustdesk-data:/root
     network_mode: "host"
@@ -18,7 +18,7 @@ services:
   hbbr:
     container_name: hbbr
     image: rustdesk/rustdesk-server:latest
-    command: hbbr
+    command: hbbr -k _
     volumes:
       - rustdesk-data:/root
     network_mode: "host"
