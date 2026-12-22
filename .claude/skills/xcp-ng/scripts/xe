@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# xe and host diagnostics on the XCP-ng host over SSH (dom0, as root).
+#   xe get <xe-command> [param=value ...]   read-only: *-list, *-param-get, *-param-list, *-data-source-*
+#   xe run <xe-command> [param=value ...]   any xe command (may change things)
+#   xe diag <name> [lines]                  fixed read-only host checks; `xe diag` lists them
+#   xe host '<shell command>'               anything on dom0 (root shell; ask first)
+. "$(dirname "$(readlink -f "$0")")/../../../lib/homelab.sh"
+usage() { sed -n '2,6p' "$0" | sed 's/^# //'; exit 1; }
+[[ $# -ge 1 ]] || usage
+hl_load_env; hl_require XCP_HOST
+ssh_opts=(-o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15)
+[[ -n "${XCP_SSH_KEY:-}" ]] && ssh_opts+=(-o IdentitiesOnly=yes -i "${XCP_SSH_KEY/#\~/$HOME}")
+target="${XCP_SSH_USER:-root}@$XCP_HOST"
+
+# remote <argv...> : run argv on dom0 with every word quoted for the remote shell.
+remote() { ssh "${ssh_opts[@]}" "$target" "$(printf '%q ' "$@")"; }
+remote_sh() { ssh "${ssh_opts[@]}" "$target" "$1"; }
+
+declare -A DIAG=(
+  [disk]='df -h --output=source,size,used,avail,pcent,target / /var/log /run/sr-mount/* | sed "s#/dev/mapper/[^ ]*#sr#"'
+  [load]='uptime; xl info | grep -E "^(total|free)_memory|^nr_cpus"; xentop -b -i 2 -d 1 | awk "/NAME/{n++} n==2"'
+  [xapi-errors]='grep -E " (error|Error|ERROR)|exception|Raised" /var/log/xensource.log | tail -n %N%'
+  [smlog]='tail -n %N% /var/log/SMlog'
+  [dmesg]='dmesg -T --level=emerg,alert,crit,err,warn | tail -n %N%'
+  [failed]='systemctl --failed --no-legend; echo "--"; xe host-list params=name-label,enabled,memory-free'
+  [smart]='for d in /dev/nvme?n1 /dev/sd?; do [ -e "$d" ] && { echo "== $d"; smartctl -H -A "$d" | sed -n "/^=== START OF SMART DATA/,\$p" | grep -v "^$"; }; done'
+  [patches]='yum -q check-update 2>&1 | tail -n %N%'
+)
+
+case $1 in
+  get)
+    [[ $# -ge 2 ]] || usage
+    cmd=$2
+    [[ $cmd == secret-* ]] && hl_die "secret-* commands are never run from here."
+    [[ $cmd =~ ^[a-z0-9-]+-(list|param-get|param-list|data-source-list|data-source-query)$ ]] \
+      || hl_die "'$cmd' is not read-only by name; use 'xe run' (it may change things)."
+    shift 2; remote xe "$cmd" "$@" | hl_redact ;;
+  run)
+    [[ $# -ge 2 ]] || usage
+    [[ $2 == secret-* ]] && hl_die "secret-* commands are never run from here."
+    shift; remote xe "$@" | hl_redact ;;
+  diag)
+    if [[ $# -lt 2 ]]; then printf '%s\n' "${!DIAG[@]}" | sort; exit 0; fi
+    script=${DIAG[$2]:-} ; [[ -n $script ]] || hl_die "Unknown diag '$2'. Run 'xe diag' for the list."
+    n=${3:-50}; [[ $n =~ ^[0-9]+$ ]] || hl_die "lines must be a number"
+    remote_sh "${script//%N%/$n}" | hl_redact ;;
+  host)
+    [[ $# -eq 2 ]] || usage
+    remote_sh "$2" | hl_redact ;;
+  *) usage ;;
+esac

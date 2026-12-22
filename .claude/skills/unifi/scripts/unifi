@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# UniFi OS / Network API. Usage: unifi <method> <path> [key=value ...] [--data JSON]
+# Path shortcuts (anything starting with / is used as is):
+#   int/<p>   /proxy/network/integration/v1/<p>     official API (sites/{siteId}/...)
+#   site/<p>  /proxy/network/api/s/$UNIFI_SITE/<p>   classic API (stat/sta, rest/user, ...)
+#   v2/<p>    /proxy/network/v2/api/site/$UNIFI_SITE/<p>
+. "$(dirname "$(readlink -f "$0")")/../../../lib/homelab.sh"
+if [[ $# -lt 2 ]]; then sed -n '2,7p' "$0" | sed 's/^# //'; printf '%s\n' "$hl_usage_common"; exit 1; fi
+hl_load_env; hl_require UNIFI_URL
+site=${UNIFI_SITE:-default}
+method=$1 path=$2; shift 2
+case $path in
+  int/*)  path="/proxy/network/integration/v1/${path#int/}" ;;
+  site/*) path="/proxy/network/api/s/$site/${path#site/}" ;;
+  v2/*)   path="/proxy/network/v2/api/site/$site/${path#v2/}" ;;
+  /*) ;;
+  *) hl_die "Path must start with /, int/, site/ or v2/" ;;
+esac
+key=$(hl_secret unifi-api-key UNIFI_API_KEY)
+hl_request "$UNIFI_URL" "header = $(hl_curl_quote "X-API-KEY: $key")" "$method" "$path" "$@"

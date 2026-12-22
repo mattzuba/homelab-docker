@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Xen Orchestra's stored cloud-config templates (the web UI's list; JSON-RPC, not REST).
+#   xo-cloud-config list                    names, ids and sizes
+#   xo-cloud-config diff <name> [file]      diff the stored template against a file (default user-data.yaml)
+#   xo-cloud-config push <name> [file]      replace the stored template with the file (changes XO)
+#   xo-cloud-config push --create <name> [file]   same, creating the template if it is missing
+. "$(dirname "$(readlink -f "$0")")/../../../lib/homelab.sh"
+usage() { sed -n '2,6p' "$0" | sed 's/^# //'; exit 1; }
+[[ $# -ge 1 ]] || usage
+hl_load_env; hl_require XO_URL
+command -v node >/dev/null || hl_die "node (22 or later) is required for XO's JSON-RPC API."
+
+rpc_js="$(dirname "$(readlink -f "$0")")/xo-rpc.mjs"
+# rpc <method> : params JSON on stdin, result JSON on stdout. The token goes through the
+# environment of node only.
+rpc() { XO_URL=$XO_URL XO_TOKEN=$(hl_secret xo-token XO_TOKEN) node "$rpc_js" "$1"; }
+
+# template_json <name> : the stored template object, or nothing if absent.
+template_json() {
+  # Called inside $(...), where set -e does not apply: fail explicitly so the caller stops.
+  local all; all=$(rpc cloudConfig.getAll </dev/null) || exit 1
+  jq -c --arg n "$1" 'map(select(.name == $n)) | .[0] // empty' <<<"$all"
+}
+
+cmd=$1; shift
+case $cmd in
+  list)
+    rpc cloudConfig.getAll </dev/null | jq -c 'map({id, name, bytes: (.template | utf8bytelength)})'
+    ;;
+  diff)
+    [[ $# -ge 1 ]] || usage
+    name=$1 file=${2:-$HL_REPO_ROOT/user-data.yaml}
+    [[ -r $file ]] || hl_die "Cannot read $file"
+    tpl=$(template_json "$name"); [[ -n $tpl ]] || hl_die "No stored cloud-config named '$name'."
+    # Exit 0 and "identical" when they match, 1 with the diff when they do not.
+    diff -u --label "xo:$name" --label "$file" <(jq -j '.template' <<<"$tpl") "$file" && echo "identical"
+    ;;
+  push)
+    create=0; [[ ${1:-} == --create ]] && { create=1; shift; }
+    [[ $# -ge 1 ]] || usage
+    name=$1 file=${2:-$HL_REPO_ROOT/user-data.yaml}
+    [[ -r $file ]] || hl_die "Cannot read $file"
+    tpl=$(template_json "$name")
+    if [[ -n $tpl ]]; then
+      if cmp -s <(jq -j '.template' <<<"$tpl") "$file"; then echo "unchanged"; exit 0; fi
+      jq -n --arg id "$(jq -r .id <<<"$tpl")" --rawfile t "$file" '{id: $id, template: $t}' \
+        | rpc cloudConfig.update >/dev/null
+      echo "updated '$name'"
+    elif ((create)); then
+      jq -n --arg n "$name" --rawfile t "$file" '{name: $n, template: $t}' | rpc cloudConfig.create >/dev/null
+      echo "created '$name'"
+    else
+      hl_die "No stored cloud-config named '$name' (pass --create to add it)."
+    fi
+    # Read it back so the result is checked, not assumed.
+    cmp -s <(template_json "$name" | jq -j '.template') "$file" \
+      || hl_die "Read-back differs from $file after the push."
+    ;;
+  *) usage ;;
+esac

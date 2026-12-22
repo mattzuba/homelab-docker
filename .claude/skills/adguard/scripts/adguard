@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# AdGuard Home API (/control). Usage: adguard <method> <path> [key=value ...] [--data JSON]
+#   adguard get /status        adguard get /querylog limit=20 search=example.com
+. "$(dirname "$(readlink -f "$0")")/../../../lib/homelab.sh"
+if [[ $# -lt 2 ]]; then sed -n '2,3p' "$0" | sed 's/^# //'; printf '%s\n' "$hl_usage_common"; exit 1; fi
+hl_load_env; hl_require ADGUARD_URL ADGUARD_USER
+pw=$(hl_secret adguard-password ADGUARD_PASSWORD)
+hl_request "${ADGUARD_URL%/}/control" "user = $(hl_curl_quote "$ADGUARD_USER:$pw")" "$@"

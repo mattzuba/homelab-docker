@@ -2,3 +2,8 @@
 cloudflared.yaml
 compose.override.yaml
 /.idea
+# Site specifics and personal settings (see CLAUDE.md)
+CLAUDE.local.md
+*.local.md
+*.local.env
+.claude/settings.local.json

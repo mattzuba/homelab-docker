@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Home Assistant APIs.
+#   ha <method> <path> [key=value ...] [--data JSON]   REST; /api is prepended if missing
+#   ha template '<jinja>'                              render a template server-side (read-only)
+#   ha wsget <type> ['{"extra":"fields"}']             WebSocket command, read-only types only
+#   ha ws <type> ['{"extra":"fields"}']                any WebSocket command (may change things)
+. "$(dirname "$(readlink -f "$0")")/../../../lib/homelab.sh"
+usage() { sed -n '2,6p' "$0" | sed 's/^# //'; printf '%s\n' "$hl_usage_common"; exit 1; }
+[[ $# -ge 2 ]] || usage
+hl_load_env; hl_require HA_URL
+tok=$(hl_secret ha-token HA_TOKEN)
+auth="header = $(hl_curl_quote "Authorization: Bearer $tok")"
+
+ws_call() { # <type> [json]
+  local type=$1 extra=${2:-'{}'} msg
+  msg=$(jq -cn --arg t "$type" --argjson e "$extra" '$e + {type: $t}') || hl_die "Extra fields must be a JSON object"
+  HL_HA_TOKEN="$tok" "$(dirname "$(readlink -f "$0")")/ha_ws.py" "$msg" | hl_redact
+}
+
+case $1 in
+  template)
+    hl_request "$HA_URL" "$auth" post /api/template --data "$(jq -cn --arg t "$2" '{template: $t}')" --raw | hl_redact ;;
+  wsget)
+    type=$2 extra=${3:-'{}'}
+    if [[ $type == supervisor/api ]]; then
+      m=$(jq -r '.method // "get"' <<<"$extra")
+      [[ $m == get ]] || hl_die "wsget only allows supervisor/api with method get; use 'ha ws' for changes."
+    elif ! [[ $type =~ ^get_[a-z_]+$|/(list|get|info|list_issues|related|list_for_display|config)$|^(auth/current_user|recorder/info|system_health/info|search/related|backup/info|config_entries/get)$ ]]; then
+      hl_die "'$type' is not on the read-only list; use 'ha ws' (it may change state)."
+    fi
+    ws_call "$type" "$extra" ;;
+  ws) ws_call "$2" "${3:-}" ;;
+  get|post|put|patch|delete)
+    method=$1 path=$2; shift 2
+    [[ $path == /api* ]] || path="/api/${path#/}"
+    hl_request "$HA_URL" "$auth" "$method" "$path" "$@" ;;
+  *) usage ;;
+esac

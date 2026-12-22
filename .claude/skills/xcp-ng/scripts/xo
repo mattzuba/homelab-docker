@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Xen Orchestra REST API (v0). Usage: xo <method> <path> [key=value ...] [--data JSON]
+#   xo get /vms fields=id,name_label,power_state filter=power_state:Running
+. "$(dirname "$(readlink -f "$0")")/../../../lib/homelab.sh"
+if [[ $# -lt 2 ]]; then sed -n '2,3p' "$0" | sed 's/^# //'; printf '%s\n' "$hl_usage_common"; exit 1; fi
+hl_load_env; hl_require XO_URL
+tok=$(hl_secret xo-token XO_TOKEN)
+auth="cookie = $(hl_curl_quote "authenticationToken=$tok")"
+
+# An XO authentication token's id IS the secret. On token paths, always mask
+# every token id (and hrefs that embed one) down to a 4-character prefix,
+# even when --raw is given.
+if [[ $2 == *authentication_tokens* ]]; then
+  args=(); for a in "$@"; do [[ $a == --raw ]] || args+=("$a"); done
+  hl_request "${XO_URL%/}/rest/v0" "$auth" "${args[@]}" --raw | jq -c '
+    ([.. | objects | select(has("id") and (has("user_id") or has("expiration") or has("created_at"))) | .id | strings]) as $ids
+    | walk(if type == "string" then
+        reduce $ids[] as $i (.; if . == $i then $i[0:4] + "…" else gsub($i; $i[0:4] + "…") end)
+      else . end)' | hl_redact
+  exit
+fi
+hl_request "${XO_URL%/}/rest/v0" "$auth" "$@"
