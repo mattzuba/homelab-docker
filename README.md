@@ -6,11 +6,9 @@ IaC for my home lab
 
 * Vaultwarden
 * Ntfy
-* Grafana
 * AdGuard Home
 * esp-updater
 * Frigate
-* Wazuh
 
 ## Common Services
 
