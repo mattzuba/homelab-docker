@@ -1,6 +1,6 @@
 ## Intro
 
-This is a Docker Compose setup for [Rivolt](https://github.com/apohor/rivolt) with a locally configured Cloudflared tunnel, Pocket ID for OIDC login, and Anthropic for AI features. Also includes Watchtower.
+This is a Docker Compose setup for [Rivolt](https://github.com/0dthq/rivolt) with a locally configured Cloudflared tunnel, Pocket ID for OIDC login, and Anthropic for AI features. Also includes Watchtower.
 
 ## Prereqs
 
@@ -24,4 +24,4 @@ This is a Docker Compose setup for [Rivolt](https://github.com/apohor/rivolt) wi
 
 * The provider slug (`pocketid`) is used in the env var names and the callback path; the redirect URL must match what is registered in Pocket ID exactly.
 * Rivolt requests `openid email profile`. Users need an email on their Pocket ID account; identity is keyed on a verified email, otherwise issuer+sub.
-* The image is pulled from `ghcr.io/apohor/rivolt:latest`, which Rivolt's CI retags on each `vX.Y.Z` release (amd64 only). Watchtower keeps it up to date.
+* The image is pulled from `ghcr.io/0dthq/rivolt:latest`, which Rivolt's CI retags on each `vX.Y.Z` release (amd64 only). Watchtower keeps it up to date.
