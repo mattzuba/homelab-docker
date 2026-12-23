@@ -33,9 +33,14 @@ the file.
   inspecting (watch for `KEY: value` lines as well as `KEY=value`). Permission to reuse a token
   for one thing does not carry over to the next. Never ask Matt to paste a credential into
   chat: he stores it with `.claude/lib/hl-secret set <key>` in a terminal.
-- **Git**: commit or push only when asked. Commits go straight to `master`, message style
-  `[service] short lowercase summary` (e.g. `[rivianmate] add RivianMate`). A push sends every
-  unpushed commit, so check `git status -sb` first and say what else goes with it.
+- **Git**: commit, push or promote only when asked. Message style `[service] short lowercase
+  summary` (e.g. `[rivianmate] add RivianMate`). Changes go through a PR: branch
+  `agent/<short-name>` from an up-to-date `master`, push it to `origin` (Forgejo), open a Forgejo
+  PR, and once Matt has reviewed it, `promote` it to a GitHub PR (`agents/README.md`). Matt merges
+  on GitHub and the bridge brings `master` back to Forgejo within minutes. GitHub is the source of
+  truth: never push to Forgejo's `master`, and push straight to GitHub's `master` only when Matt
+  asks for that. Commits become public, author email included, so don't use an address on the
+  homelab's domain.
 - Before building a new service, read the most recent comparable directory (`forgejo/`,
   `rivianmate/`, `rivolt/`) and mirror it.
 
@@ -135,7 +140,7 @@ Each service directory holds `compose.yml` (older ones use `compose.yaml`), `.en
 
 Claude does:
 1. Research upstream's deployment docs, write the service directory, validate, and (when asked)
-   commit and push.
+   open the PR. Hosts clone from GitHub, so step 3 needs it merged there.
 2. Create the VM and verify the baseline (`xcp-ng` skill, "Creating a VM").
 3. On the VM:
    ```sh
