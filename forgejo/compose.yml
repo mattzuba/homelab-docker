@@ -56,6 +56,9 @@ services:
       FORGEJO__repository__DEFAULT_PRIVATE: private
       FORGEJO__session__COOKIE_SECURE: true
       FORGEJO__mailer__ENABLED: false
+      # `uses: actions/checkout@v4` means GitHub's action, as it does in the
+      # workflows of repos synced from GitHub (default: data.forgejo.org).
+      FORGEJO__actions__DEFAULT_ACTIONS_URL: https://github.com
     volumes:
       - forgejo-data:/var/lib/gitea
     cap_drop:
