@@ -4,11 +4,18 @@ IaC for my home lab
 
 ## Core Services
 
-* Vaultwarden
-* Ntfy
-* AdGuard Home
-* esp-updater
-* Frigate
+* `agents`: bridge between Forgejo and GitHub for AI agents
+* `dns`: AdGuard Home with unbound
+* `forgejo`: Forgejo
+* `ntfy`: ntfy
+* `nvr`: Frigate
+* `pagewatch`: watches a web page and sends ntfy alerts
+* `pocketid`: Pocket ID
+* `rivianmate`: RivianMate
+* `rivolt`: Rivolt
+* `rustdesk`: RustDesk server
+* `vaultwarden`: Vaultwarden
+* `xo`: Xen Orchestra
 
 ## Common Services
 
