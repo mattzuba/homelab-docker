@@ -99,9 +99,9 @@ effort change.
 |---|---|---|
 | `promote/ready` | You | Open a GitHub PR for this branch, ready for review. |
 | `promote/draft` | You | Same, as a draft GitHub PR. |
-| `promote/blocked` | Bridge | Couldn't promote: checks not green, conflict with GitHub's `main`, or the label wasn't added by you. A comment says which. Fix it and add `promote/ready` again. |
-| `promote/open` | Bridge | The GitHub PR is open; its link is in a comment. Later phase: new pushes to the branch are forwarded to it. |
-| `promote/merged` | Bridge | Merged on GitHub. The bridge closes this PR and its issue. |
+| `promote/blocked` | Bridge | Couldn't promote: checks failed or never ran, commits were pushed after you added the label, conflict with GitHub's copy of the branch, or the label wasn't added by you. A comment says which. Fix it and add `promote/ready` again. |
+| `promote/open` | Bridge | The GitHub PR is open; its link is in a comment. To send later pushes to it, add `promote/ready` again (later phase: forwarded automatically). |
+| `promote/merged` | Bridge | Merged on GitHub. The bridge closes this PR and its issue, and deletes the branch on both sides. |
 | `promote/closed` | Bridge | Closed on GitHub without merging. This PR stays open for you to decide. |
 
 ## `kind/*`: what the change is

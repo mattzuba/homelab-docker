@@ -1,6 +1,6 @@
 # Agent harness: plan
 
-Status: **phase 1 is being deployed** with one pilot repo. This directory holds the bridge
+Status: **phase 1 is running** with one pilot repo, plus the `promote/*` labels from phase 4. This directory holds the bridge
 (`bridge.py`) and the Forgejo setup script (`setup.py`); the dispatcher comes in phase 3. How to run
 them is in [README.md](README.md), labels are documented in [LABELS.md](LABELS.md).
 
@@ -25,11 +25,11 @@ Principles:
 | Forgejo | existing `forgejo/` VM | code, issues, PRs, Actions | the workspace and CI front end |
 | Bridge | `agents` VM (this directory) | GitHub tokens, ntfy token | syncs `main` from GitHub, promotes branches to GitHub PRs, closes things out when GitHub PRs merge |
 | Dispatcher | `agents` VM (this directory) | Forgejo `bridge` token, ntfy token | polls Forgejo for labels, mentions, reviews and check results; starts `harness` workflow runs |
-| Runner host | new VM (or bare metal) | runner registration | starts one ephemeral KVM VM per job from GitHub's runner images |
+| Runner host | a machine that runs KVM natively, not a VM on XCP-ng | runner registration | starts one ephemeral KVM VM per job from GitHub's runner images |
 | Job VMs | on the runner host | per-job secrets only | run CI jobs and agent sessions, then are destroyed |
 | `harness` repo | Forgejo, under your user | Claude and `claude-bot` tokens (Actions secrets), per-repo agent guides | the only home of agent workflows and prompts |
 
-New VMs: two.
+New VMs: one, plus a home for the runner.
 
 - **`agents`**: default size (2 vCPU, 2 GiB, 25 GiB), outbound only. Runs no repo code.
   Kept separate from Forgejo so the GitHub tokens don't sit on the same machine as Forgejo, and
@@ -37,8 +37,8 @@ New VMs: two.
 - **Runner host**: built separately by Matt after the storage upgrade. Its location barely
   matters because runners only connect outward. Sizing: about 16 GB RAM per CI slot and 4 to 8 GB
   per agent slot, so 24 to 32 GB to start, plus most of the new storage for runner images and
-  per-job overlays. On XCP-ng it depends on nested virtualization, which is experimental there;
-  test that early.
+  per-job overlays. It can't be a VM on XCP-ng: its documentation calls nested
+  virtualization unsupported and insecure, with a risk of crashing the host.
 
 ## Repos and sync
 
@@ -282,8 +282,8 @@ Everything goes to the ntfy topic `git`:
    has no checks to wait for yet.
 3. **Agents.** The `agents` VM, the dispatcher, the `harness` repo and its workflows, the CI-fix
    loop, usage summaries.
-4. **Automation.** The `promote/*` labels handled by the bridge, GitHub review comments copied
-   back, all ntfy alerts.
+4. **Automation.** The `promote/*` labels handled by the bridge (done early, with phase 1), GitHub
+   review comments copied back, all ntfy alerts.
 5. **Extras.** A reviewer agent (`mode/review` on every agent PR), parallel agents when limits
    allow.
 
@@ -328,5 +328,6 @@ Everything goes to the ntfy topic `git`:
 | 2026-12-20 | Order between issues uses Forgejo's native dependencies; a dependency counts as met when its issue closes (merged on GitHub). |
 | 2026-12-20 | Secrets live in `agents/.env`, Forgejo Actions secrets and the runner host; two Forgejo bot users (`bridge`, `claude-bot`); agent jobs run in three steps so the Claude process holds no Forgejo token. |
 | 2026-12-20 | Claude Code is installed per agent job at a pinned version; the runner image stays identical to GitHub's build. |
+| 2026-12-22 | A `promote/*` label doesn't count if commits were pushed after it: what gets published is what was reviewed. |
 | 2026-12-22 | The bridge refuses to publish commits whose messages would close a GitHub issue, and strips such references from PR bodies: Forgejo and GitHub number issues separately. |
 | 2026-12-20 | The install is a local composite action in `harness` running Anthropic's official installer, not a third-party action: `anthropics/claude-code-base-action` always runs Claude and fixes the version per release, and `pleaseai/setup-claude-code` is a small third-party project. |
