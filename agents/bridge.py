@@ -1,0 +1,482 @@
+#!/usr/bin/env python3
+"""Keep Forgejo copies of GitHub repos current, and publish agent branches as GitHub PRs.
+
+Forgejo's default branch is only ever fast-forwarded from GitHub, and only branches named
+agent/* are ever pushed to GitHub. Neither push is ever forced. This is the only part of the
+agent harness that holds GitHub tokens.
+
+Standard library plus git. Configuration is by environment variable (see .env.example). Run
+with no arguments to sync on a loop, or with one of:
+
+  --once                    one sync of every repo, then exit (non-zero if one failed)
+  --healthy                 exit 0 if the loop has finished a sync recently
+  --test-notify             send a test notification and exit
+  promote ORG/REPO NUMBER   open a GitHub PR for that Forgejo PR (--draft, --dry-run,
+                            --no-checks-ok; see promote --help)
+"""
+import argparse
+import base64
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+STATE_DIR = os.environ.get("STATE_DIR", "/state")
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+HEARTBEAT_FILE = os.path.join(STATE_DIR, "last-sync")
+INTERVAL = float(os.environ.get("SYNC_INTERVAL_MINUTES") or "5") * 60
+GITHUB_API = os.environ.get("GITHUB_API_URL") or "https://api.github.com"
+GITHUB_URL = os.environ.get("GITHUB_URL") or "https://github.com"
+USER_AGENT = "homelab-agents-bridge"  # Cloudflare refuses urllib's default
+FAILURES_BEFORE_ALERT = 3  # for errors that may pass on their own
+TOKEN_WARNING_DAYS = 14
+GIT_TIMEOUT = 1800
+AGENT_BRANCH = re.compile(r"agent/[A-Za-z0-9][A-Za-z0-9._-]*")
+FOOTER = "This change was written by an AI agent and reviewed by a person before it was opened."
+
+# GitHub closes issues for these words in a PR body or a commit message. The numbers here are
+# Forgejo's, so on GitHub they would close unrelated issues.
+CLOSING = r"(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)"
+ISSUE_REF = r"(?:[\w.-]+/[\w.-]+#\d+|#\d+|GH-\d+|https?://\S+/issues/\d+)"
+CLOSING_REF = re.compile(rf"\b{CLOSING}\b:?\s+{ISSUE_REF}", re.I)
+
+
+class BridgeError(Exception):
+    """Something failed that may work next time. The message is safe to log and notify."""
+
+
+class Refused(BridgeError):
+    """Something a person has to look at; waiting will not fix it."""
+
+
+def log(message):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), message, flush=True)
+
+
+def setting(name):
+    value = os.environ.get(name, "")
+    if not value:
+        raise Refused(f"{name} is not set")
+    return value
+
+
+# --- HTTP ------------------------------------------------------------------
+
+def request_json(url, token, method="GET", body=None, scheme="token", missing_ok=False):
+    """Return (parsed JSON or None, response headers)."""
+    request = urllib.request.Request(
+        url, method=method, data=None if body is None else json.dumps(body).encode(),
+        headers={"Authorization": f"{scheme} {token}", "User-Agent": USER_AGENT,
+                 "Accept": "application/json", "Content-Type": "application/json"})
+    where = f"{method} {urllib.parse.urlsplit(url).netloc}{urllib.parse.urlsplit(url).path}"
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            data = response.read()
+            return (json.loads(data) if data else None), response.headers
+    except urllib.error.HTTPError as error:
+        if error.code == 404 and missing_ok:
+            return None, error.headers
+        try:
+            detail = json.loads(error.read())
+            detail = f"{detail.get('message', '')} {detail.get('errors') or ''}".strip()
+        except (ValueError, AttributeError):
+            detail = ""
+        raise BridgeError(f"{where}: HTTP {error.code} {detail}".strip()) from None
+    except (OSError, ValueError) as error:
+        raise BridgeError(f"{where}: {error}") from None
+
+
+def forgejo(path, method="GET", body=None, missing_ok=False):
+    url = setting("FORGEJO_URL").rstrip("/") + "/api/v1" + path
+    return request_json(url, setting("FORGEJO_TOKEN"), method, body, missing_ok=missing_ok)[0]
+
+
+def forgejo_pages(path):
+    found, page = [], 1
+    while True:
+        batch = forgejo(f"{path}?limit=50&page={page}")
+        if not batch:
+            return found
+        found += batch
+        page += 1
+
+
+# --- accounts: one Forgejo org per GitHub account --------------------------
+
+class Account:
+    def __init__(self, prefix):
+        self.name = prefix.lower()
+        self.org = setting(f"{prefix}_FORGEJO_ORG")
+        self.owner = setting(f"{prefix}_GITHUB_OWNER")
+        self.token = setting(f"{prefix}_GITHUB_TOKEN")
+        self.expires = None
+
+    def github(self, path, method="GET", body=None, missing_ok=False):
+        data, headers = request_json(
+            GITHUB_API + path, self.token, method, body, "Bearer", missing_ok)
+        self.expires = headers.get("github-authentication-token-expiration") or self.expires
+        return data
+
+
+def accounts():
+    found = [Account(prefix) for prefix in ("PERSONAL", "COMPANY")
+             if os.environ.get(f"{prefix}_GITHUB_TOKEN")]
+    if not found:
+        raise Refused("no GitHub account is configured")
+    if len({account.org.lower() for account in found}) != len(found):
+        raise Refused("two GitHub accounts use the same Forgejo org")
+    return found
+
+
+# --- git -------------------------------------------------------------------
+
+class Repo:
+    """A bare clone that both sides are fetched into."""
+
+    def __init__(self, account, name):
+        self.account = account
+        self.name = name
+        self.full_name = f"{account.org}/{name}"
+        self.github_name = f"{account.owner}/{name}"
+        self.path = os.path.join(STATE_DIR, "repos", account.org, f"{name}.git")
+        self.urls = {
+            "forgejo": f"{setting('FORGEJO_URL').rstrip('/')}/{self.full_name}.git",
+            "github": f"{GITHUB_URL}/{self.github_name}.git",
+        }
+
+    def git(self, *args, ok=(0,)):
+        """Run git with the tokens in its environment, so they are never in argv or on disk."""
+        basic = base64.b64encode(f"x-access-token:{self.account.token}".encode()).decode()
+        config = {
+            f"http.{setting('FORGEJO_URL').rstrip('/')}/.extraHeader":
+                f"Authorization: token {setting('FORGEJO_TOKEN')}",
+            f"http.{GITHUB_URL}/.extraHeader": f"Authorization: Basic {basic}",
+            "http.followRedirects": "false",
+            "core.hooksPath": "/dev/null",
+            "gc.auto": "0",
+        }
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": "/nonexistent", "LC_ALL": "C",
+               "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+               "GIT_CONFIG_COUNT": str(len(config))}
+        for index, (key, value) in enumerate(config.items()):
+            env[f"GIT_CONFIG_KEY_{index}"] = key
+            env[f"GIT_CONFIG_VALUE_{index}"] = value
+        try:
+            done = subprocess.run(["git", "-C", self.path, *args], env=env, text=True,
+                                  errors="replace", capture_output=True, timeout=GIT_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            raise BridgeError(f"git {args[0]} timed out") from None
+        if done.returncode not in ok:
+            lines = [line for line in done.stderr.splitlines() if line.strip()]
+            raise BridgeError(f"git {args[0]}: {' / '.join(lines[-3:]) or done.returncode}")
+        return done
+
+    def ensure_clone(self):
+        if not os.path.exists(os.path.join(self.path, "HEAD")):
+            os.makedirs(self.path, exist_ok=True)
+            self.git("init", "--quiet", "--bare")
+
+    def remote_head(self, side, branch):
+        """The commit a branch is at on one side, or None if it does not exist there."""
+        out = self.git("ls-remote", self.urls[side], f"refs/heads/{branch}").stdout.split()
+        return out[0] if out else None
+
+    def fetch(self, side, branch):
+        ref = f"refs/{side}/{branch}"
+        self.git("fetch", "--quiet", "--no-tags", self.urls[side], f"+refs/heads/{branch}:{ref}")
+        return self.git("rev-parse", ref).stdout.strip()
+
+    def is_ancestor(self, older, newer):
+        return self.git("merge-base", "--is-ancestor", older, newer, ok=(0, 1)).returncode == 0
+
+    def push(self, side, commit, branch):
+        # No "+" and no --force: anything but a fast-forward is refused by the other end.
+        self.git("push", "--quiet", self.urls[side], f"{commit}:refs/heads/{branch}")
+
+
+def default_branch(repo):
+    found = repo.account.github(f"/repos/{repo.github_name}", missing_ok=True)
+    if found is None:
+        raise Refused(f"{repo.github_name} is not on GitHub, or the {repo.account.name} token "
+                      "cannot see it")
+    return found["default_branch"]
+
+
+def sync(repo, branch=None):
+    """Fast-forward Forgejo's default branch from GitHub. Returns the branch and what changed."""
+    branch = branch or default_branch(repo)
+    repo.ensure_clone()
+    source = repo.remote_head("github", branch)
+    target = repo.remote_head("forgejo", branch)
+    if source is None:
+        raise Refused(f"GitHub has no {branch} branch (empty repo?)")
+    if source == target:
+        return branch, None
+    source = repo.fetch("github", branch)
+    if target is not None:
+        target = repo.fetch("forgejo", branch)
+        if not repo.is_ancestor(target, source):
+            raise Refused(f"{branch} is not a fast-forward: Forgejo is at {target[:10]}, GitHub "
+                          f"at {source[:10]}. Nothing was pushed.")
+    repo.push("forgejo", source, branch)
+    return branch, f"{branch} {target[:10] if target else '(new)'} -> {source[:10]}"
+
+
+# --- notifications and state -----------------------------------------------
+
+def notify(title, message, priority=3, tags=(), click=None):
+    body = {"topic": os.environ.get("NTFY_TOPIC") or "git", "title": title, "message": message,
+            "priority": priority, "tags": list(tags)}
+    if click:
+        body["click"] = click
+    try:
+        request_json(setting("NTFY_URL"), setting("NTFY_TOKEN"), "POST", body, "Bearer")
+        return True
+    except BridgeError as error:
+        log(f"notification not sent: {error}")
+        return False
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as handle:
+            return json.load(handle)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def save_state(state):
+    with open(STATE_FILE + ".new", "w", encoding="utf-8") as handle:
+        json.dump(state, handle, indent=1)
+    os.replace(STATE_FILE + ".new", STATE_FILE)
+
+
+def record(state, key, error):
+    """Alert once when something breaks and once when it works again."""
+    problems = state.setdefault("problems", {})
+    problem = problems.get(key)
+    if error is None:
+        if problem and problem["alerted"]:
+            if not notify(f"{key}: working again", "The last sync succeeded.", 2,
+                          ["white_check_mark"]):
+                return  # say so next time
+        problems.pop(key, None)
+        return
+    problem = problems.setdefault(key, {"count": 0, "alerted": ""})
+    problem["count"] += 1
+    refused = isinstance(error, Refused)
+    kind = str(error) if refused else "failing"
+    if problem["alerted"] != kind and (refused or problem["count"] >= FAILURES_BEFORE_ALERT):
+        if notify(f"{key}: sync {'refused' if refused else 'failing'}", str(error), 4, ["warning"]):
+            problem["alerted"] = kind
+
+
+def check_expiry(state, account):
+    if not account.expires:
+        return
+    day = re.match(r"\d{4}-\d\d-\d\d", account.expires)
+    if not day:
+        return
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    left = (datetime.date.fromisoformat(day.group()) - today).days
+    warned = state.setdefault("expiry_warned", {})
+    if left <= TOKEN_WARNING_DAYS and warned.get(account.name) != str(today):
+        if notify(f"GitHub token ({account.name}) expires in {left} days",
+                  f"It expires on {day.group()}. Replace it in agents/.env.", 4, ["key"]):
+            warned[account.name] = str(today)
+
+
+def sync_all():
+    """Sync every repo in every configured org. Returns the number that failed."""
+    state = load_state()
+    failed = 0
+    for account in accounts():
+        try:
+            names = [repo["name"] for repo in forgejo_pages(f"/orgs/{account.org}/repos")
+                     if not repo["archived"]]
+            record(state, account.org, None)
+        except BridgeError as error:
+            log(f"{account.org}: {error}")
+            record(state, account.org, error)
+            failed += 1
+            continue
+        for name in names:
+            repo = Repo(account, name)
+            try:
+                _, change = sync(repo)
+                if change:
+                    log(f"{repo.full_name}: {change}")
+                record(state, repo.full_name, None)
+            except BridgeError as error:
+                log(f"{repo.full_name}: {error}")
+                record(state, repo.full_name, error)
+                failed += 1
+        check_expiry(state, account)
+    save_state(state)
+    with open(HEARTBEAT_FILE, "w", encoding="utf-8") as handle:
+        handle.write(str(time.time()))
+    return failed
+
+
+def healthy():
+    try:
+        with open(HEARTBEAT_FILE, encoding="utf-8") as handle:
+            return time.time() - float(handle.read()) < 3 * INTERVAL + GIT_TIMEOUT
+    except (FileNotFoundError, ValueError):
+        return False
+
+
+# --- promote ---------------------------------------------------------------
+
+def github_body(text):
+    """A Forgejo PR body made safe for GitHub: no Forgejo issue numbers and no mentions."""
+    lines = []
+    for line in (text or "").splitlines():
+        bare = CLOSING_REF.sub("", line)
+        if bare != line and not re.search(r"\w", bare):
+            continue  # the line only closed an issue
+        line = re.sub(r"(?<![\w/&])#(\d+)\b", r"Forgejo issue \1", line)
+        lines.append(re.sub(r"(?<![\w.`/])@(?=[A-Za-z0-9])", "@\u200b", line))
+    return ("\n".join(lines).strip() + f"\n\n---\n{FOOTER}").strip()
+
+
+def set_label(repo, number, name):
+    """Add an org label by name. Its scope is exclusive, so it replaces promote/ready etc."""
+    ids = [label["id"] for label in forgejo_pages(f"/orgs/{repo.account.org}/labels")
+           if label["name"] == name]
+    if not ids:
+        raise BridgeError(f"label {name} does not exist in {repo.account.org}")
+    forgejo(f"/repos/{repo.full_name}/issues/{number}/labels", "POST", {"labels": ids})
+
+
+def check_promotable(repo, pull, base, no_checks_ok):
+    """Refuse unless this PR may go to GitHub. Returns the branch and the exact commit."""
+    branch, commit = pull["head"]["ref"], pull["head"]["sha"]
+    if pull["state"] != "open":
+        raise Refused("the Forgejo PR is not open")
+    if (pull["head"].get("repo") or {}).get("full_name", "").lower() != repo.full_name.lower():
+        raise Refused("the Forgejo PR comes from another repo")
+    if not AGENT_BRANCH.fullmatch(branch):
+        raise Refused(f"{branch} is not an agent/<name> branch")
+    if pull["base"]["ref"] != base:
+        raise Refused(f"the Forgejo PR targets {pull['base']['ref']}, not {base}")
+
+    status = forgejo(f"/repos/{repo.full_name}/commits/{commit}/status")
+    if not status["total_count"]:
+        if not no_checks_ok:
+            raise Refused("no Forgejo checks ran on this commit (--no-checks-ok to go ahead)")
+        log("warning: no Forgejo checks ran on this commit")
+    elif status["state"] != "success":
+        raise Refused(f"Forgejo checks are not green: {status['state']}")
+
+    if repo.fetch("forgejo", branch) != commit:
+        raise Refused(f"{branch} moved while it was being checked; try again")
+    main = repo.fetch("github", base)
+    commits = repo.git("log", "--format=%H", f"{main}..{commit}").stdout.split()
+    if not commits:
+        raise Refused(f"{branch} has nothing that GitHub's {base} does not")
+    for sha in commits:
+        message = repo.git("log", "-1", "--format=%B", sha).stdout
+        found = CLOSING_REF.search(message)
+        if found:
+            raise Refused(f"commit {sha[:10]} says \"{found.group()}\", which could close an "
+                          "unrelated GitHub issue; reword it")
+    return branch, commit
+
+
+def promote(full_name, number, draft=False, dry_run=False, no_checks_ok=False):
+    org, _, name = full_name.partition("/")
+    account = next((a for a in accounts() if a.org.lower() == org.lower()), None)
+    if not account or not re.fullmatch(r"[\w.-]+", name):
+        raise Refused(f"{full_name} is not in a configured Forgejo org")
+    repo = Repo(account, name)
+    base, _ = sync(repo)
+    pull = forgejo(f"/repos/{repo.full_name}/pulls/{number}")
+    branch, commit = check_promotable(repo, pull, base, no_checks_ok)
+
+    published = repo.remote_head("github", branch)
+    if published and published != commit:
+        if not repo.is_ancestor(repo.fetch("github", branch), commit):
+            raise Refused(f"GitHub's {branch} has commits this branch does not; not overwriting it")
+
+    title, body = pull["title"], github_body(pull["body"])
+    if dry_run:
+        print(f"Would push {commit[:10]} to {repo.github_name} {branch} and open a "
+              f"{'draft ' if draft else ''}PR into {base}:\n\n{title}\n\n{body}")
+        return None
+    if published != commit:
+        repo.push("github", commit, branch)
+
+    head = urllib.parse.quote(f"{account.owner}:{branch}")
+    existing = account.github(
+        f"/repos/{repo.github_name}/pulls?state=open&head={head}"
+        f"&base={urllib.parse.quote(base)}")
+    opened = existing[0] if existing else account.github(
+        f"/repos/{repo.github_name}/pulls", "POST",
+        {"title": title, "body": body, "head": branch, "base": base, "draft": draft})
+    url = opened["html_url"]
+    log(f"{repo.full_name}#{number}: {'updated' if existing else 'opened'} {url}")
+
+    # The GitHub PR exists now, so trouble from here on must not look like a failed promote.
+    try:
+        forgejo(f"/repos/{repo.full_name}/issues/{number}/comments", "POST",
+                {"body": f"{'Updated' if existing else 'Opened'} on GitHub: {url}"})
+        set_label(repo, number, "promote/open")
+    except BridgeError as error:
+        log(f"warning: the GitHub PR is open, but Forgejo was not updated: {error}")
+    notify(f"{repo.full_name}: GitHub PR {'updated' if existing else 'opened'}", title,
+           tags=["rocket"], click=url)
+    return url
+
+
+# --- command line ----------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--once", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--healthy", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--test-notify", action="store_true", help=argparse.SUPPRESS)
+    commands = parser.add_subparsers(dest="command")
+    command = commands.add_parser("promote", help="open a GitHub PR for a Forgejo PR")
+    command.add_argument("repo", metavar="ORG/REPO")
+    command.add_argument("number", type=int)
+    command.add_argument("--draft", action="store_true", help="open it as a draft")
+    command.add_argument("--dry-run", action="store_true",
+                         help="check everything and print the PR, but publish nothing")
+    command.add_argument("--no-checks-ok", action="store_true",
+                         help="go ahead when no checks ran (never when they failed)")
+    args = parser.parse_args()
+
+    if args.healthy:
+        return 0 if healthy() else 1
+    if args.test_notify:
+        return 0 if notify("Agent bridge", "Test notification.", 2) else 1
+    try:
+        if args.command == "promote":
+            promote(args.repo, args.number, args.draft, args.dry_run, args.no_checks_ok)
+            return 0
+        accounts()  # fail at once on missing settings
+        if args.once:
+            return 1 if sync_all() else 0
+    except BridgeError as error:
+        log(f"error: {error}")
+        return 1
+
+    log(f"syncing every {INTERVAL / 60:g} minutes")
+    while True:
+        try:
+            sync_all()
+        except Exception as error:  # keep the loop alive; the healthcheck notices if it persists
+            log(f"sync failed: {type(error).__name__}: {error}")
+        time.sleep(INTERVAL)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,73 @@
+include:
+  - path: ../common/watchtower/compose.yaml
+
+services:
+  # One Python process (standard library plus git) that keeps the Forgejo copies
+  # of GitHub repos current and publishes agent branches as GitHub PRs. It only
+  # makes outbound HTTPS requests; nothing is published. This is the only
+  # container that gets the GitHub tokens. The script is mounted from this
+  # directory, so `git pull` followed by `docker compose restart bridge` picks
+  # up changes. The full python image is used because it includes git.
+  bridge:
+    image: python:3
+    restart: unless-stopped
+    init: true
+    hostname: bridge.${HOSTNAME:?Set the HOSTNAME .env variable}
+    user: "1000:1000"
+    command: ["python", "-u", "/app/bridge.py"]
+    environment:
+      FORGEJO_URL: ${FORGEJO_URL:?Set FORGEJO_URL in .env}
+      FORGEJO_TOKEN: ${FORGEJO_TOKEN:?Set FORGEJO_TOKEN in .env}
+      PERSONAL_FORGEJO_ORG: ${PERSONAL_FORGEJO_ORG:-}
+      PERSONAL_GITHUB_OWNER: ${PERSONAL_GITHUB_OWNER:-}
+      PERSONAL_GITHUB_TOKEN: ${PERSONAL_GITHUB_TOKEN:-}
+      COMPANY_FORGEJO_ORG: ${COMPANY_FORGEJO_ORG:-}
+      COMPANY_GITHUB_OWNER: ${COMPANY_GITHUB_OWNER:-}
+      COMPANY_GITHUB_TOKEN: ${COMPANY_GITHUB_TOKEN:-}
+      NTFY_URL: ${NTFY_URL:?Set NTFY_URL in .env}
+      NTFY_TOPIC: ${NTFY_TOPIC:-git}
+      NTFY_TOKEN: ${NTFY_TOKEN:?Set NTFY_TOKEN in .env}
+      SYNC_INTERVAL_MINUTES: ${SYNC_INTERVAL_MINUTES:-5}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ./bridge.py:/app/bridge.py:ro
+      # Bare clones, so a sync only transfers what is new, and which problems
+      # have been reported. Everything here can be rebuilt.
+      - bridge-state:/state
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      bridge-init:
+        condition: service_completed_successfully
+    labels:
+      - com.centurylinklabs.watchtower.scope=${HOSTNAME}
+    healthcheck:
+      test: ["CMD", "python", "/app/bridge.py", "--healthy"]
+      interval: 5m
+      timeout: 10s
+      retries: 1
+      start_period: 10m
+
+  # A new named volume belongs to root; hand it to the bridge's user.
+  bridge-init:
+    image: python:3
+    network_mode: none
+    command: ["chown", "1000:1000", "/state"]
+    volumes:
+      - bridge-state:/state
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+    security_opt:
+      - no-new-privileges:true
+    labels:
+      - com.centurylinklabs.watchtower.scope=${HOSTNAME}
+
+volumes:
+  bridge-state:
