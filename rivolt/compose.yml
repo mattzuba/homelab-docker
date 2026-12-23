@@ -4,7 +4,7 @@ include:
 
 services:
   rivolt:
-    image: ghcr.io/apohor/rivolt:latest
+    image: ghcr.io/0dthq/rivolt:latest
     restart: unless-stopped
     hostname: rivolt.${HOSTNAME:?Set the HOSTNAME .env variable}
     env_file: .env
