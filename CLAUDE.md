@@ -16,7 +16,8 @@ usernames, object IDs). Those live in git-ignored files:
 | `.claude/skills/<skill>/site.local.md` | IDs and notes for one system | When that skill runs |
 | Desktop keyring (`.claude/lib/hl-secret`) | API tokens and passwords | By the wrappers, never shown |
 
-If `CLAUDE.local.md` is missing (fresh clone or worktree), say so before acting on anything
+If `CLAUDE.local.md` is missing (fresh clone, or a worktree Claude Code didn't make:
+`.worktreeinclude` copies these files into its own), say so before acting on anything
 host-specific. Volatile facts carry an "as of" date; re-check them live instead of trusting
 the file.
 
@@ -33,14 +34,15 @@ the file.
   inspecting (watch for `KEY: value` lines as well as `KEY=value`). Permission to reuse a token
   for one thing does not carry over to the next. Never ask Matt to paste a credential into
   chat: he stores it with `.claude/lib/hl-secret set <key>` in a terminal.
-- **Git**: commit, push or promote only when asked. Message style `[service] short lowercase
-  summary` (e.g. `[rivianmate] add RivianMate`). Changes go through a PR: branch
-  `agent/<short-name>` from an up-to-date `master`, push it to `origin` (Forgejo), open a Forgejo
-  PR, and once Matt has reviewed it, `promote` it to a GitHub PR (`agents/README.md`). Matt merges
-  on GitHub and the bridge brings `master` back to Forgejo within minutes. GitHub is the source of
-  truth: never push to Forgejo's `master`, and push straight to GitHub's `master` only when Matt
-  asks for that. Commits become public, author email included, so don't use an address on the
-  homelab's domain.
+- **Git**: changes go through Forgejo with the `forgejo` skill: an issue Matt approved
+  (`agent/ready`), branch `agent/<name>` from an up-to-date `master`, a Forgejo PR to `origin`, and
+  Matt's `promote/*` label, which makes the bridge open the GitHub PR (`agents/README.md`). An
+  approved issue covers committing, pushing its branch and opening its PR; without one, commit and
+  push only when asked. Matt merges on GitHub and the bridge brings `master` back to Forgejo
+  within minutes. GitHub is the source of truth: never push to Forgejo's `master`, and push
+  straight to GitHub's `master` only when Matt asks for that. Message style `[service] short
+  lowercase summary` (e.g. `[rivianmate] add RivianMate`). Commits become public, author email
+  included, so don't use an address on the homelab's domain.
 - Before building a new service, read the most recent comparable directory (`forgejo/`,
   `rivianmate/`) and mirror it.
 
@@ -57,6 +59,7 @@ prompt). Load the skill for the system at hand:
 | `home-assistant` | Entities, automations, registries, integrations, HA OS supervisor | HA REST + WebSocket |
 | `adguard` | DNS filtering, query log, rewrites, clients; unbound behind it | AdGuard Home `/control` |
 | `cloudflare` | Public DNS records, tunnels and their health, Access apps; stale-record cleanup | Cloudflare API v4 |
+| `forgejo` | Issues, PRs, checks and job logs in any repo behind Forgejo; converting a repo to that workflow | Forgejo API v1 |
 
 `.claude/lib/hl-secret status` shows which credentials are stored. If a wrapper reports a
 missing secret or setting, give Matt that skill's "Setup" steps.

@@ -1,0 +1,5 @@
+# Git-ignored files that Claude Code copies into each worktree it creates (subagents, parallel
+# sessions). Same syntax as .gitignore. Never add .env files: worktrees don't deploy.
+CLAUDE.local.md
+homelab.local.env
+.claude/skills/*/site.local.md

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Set up Forgejo for the agent harness. Safe to run again: it only adds or corrects.
+"""Set up Forgejo for the agent workflow. Safe to run again: it only adds or corrects.
 
 Run it from a workstation as a Forgejo site admin or org owner, not on the agents VM:
 
   setup.py org ORG              create the org, its bot teams and the labels
+      --prune                   delete org labels that are not in labels.json
   setup.py repo ORG/NAME [...]  create the repo and protect its default branch
       --default-branch BRANCH   the GitHub repo's default branch (default: main)
       --no-actions              leave Forgejo Actions off (until there is a runner)
@@ -95,7 +96,7 @@ class Forgejo:
             page += 1
 
 
-def setup_org(api, org):
+def setup_org(api, org, prune=False):
     for user in TEAMS.values():
         if api.call("GET", f"/users/{user}", missing_ok=True) is None:
             sys.exit(f"User {user} does not exist yet; create the bot users first (see README)")
@@ -131,8 +132,13 @@ def setup_org(api, org):
             updated += 1
     print(f"{org}: {len(wanted_labels)} labels ({created} created, {updated} updated)")
     extra = sorted(set(existing) - {label["name"] for label in wanted_labels})
-    if extra:
-        print(f"{org}: labels not in labels.json, left alone: {', '.join(extra)}")
+    if extra and prune:
+        for name in extra:
+            api.call("DELETE", f"/orgs/{org}/labels/{existing[name]['id']}")
+        print(f"{org}: deleted labels not in labels.json: {', '.join(extra)}")
+    elif extra:
+        print(f"{org}: labels not in labels.json, left alone (--prune deletes them): "
+              f"{', '.join(extra)}")
 
 
 def setup_repo(api, full_name, branch, actions):
@@ -168,7 +174,9 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("org").add_argument("org")
+    org = commands.add_parser("org")
+    org.add_argument("org")
+    org.add_argument("--prune", action="store_true")
     repo = commands.add_parser("repo")
     repo.add_argument("repos", nargs="+", metavar="ORG/NAME")
     repo.add_argument("--default-branch", default="main")
@@ -176,7 +184,7 @@ def main():
     args = parser.parse_args()
     api = Forgejo()
     if args.command == "org":
-        setup_org(api, args.org)
+        setup_org(api, args.org, args.prune)
     else:
         for full_name in args.repos:
             setup_repo(api, full_name, args.default_branch, not args.no_actions)
