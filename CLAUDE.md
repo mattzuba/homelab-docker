@@ -42,7 +42,7 @@ the file.
   asks for that. Commits become public, author email included, so don't use an address on the
   homelab's domain.
 - Before building a new service, read the most recent comparable directory (`forgejo/`,
-  `rivianmate/`, `rivolt/`) and mirror it.
+  `rivianmate/`) and mirror it.
 
 ## Tools: skills over MCP
 
