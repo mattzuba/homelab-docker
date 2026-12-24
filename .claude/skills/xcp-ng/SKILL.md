@@ -88,18 +88,25 @@ root filesystem grows on first boot), UEFI, auto power-on.
    jq -n --rawfile cc <filled user-data> --arg name <fqdn> --arg desc "<Human name>" \
      --arg tpl <template id> --arg net <network id> \
      '{name_label:$name, name_description:$desc, template:$tpl, cpus:2, memory:2147483648,
-       autoPoweron:true, vifs:[{network:$net}], cloud_config:$cc, boot:false}' > body.json
+       autoPoweron:true, vifs:[{device:"0", network:$net}], cloud_config:$cc,
+       destroy_cloud_config_vdi:true, boot:true}' > body.json
    ```
-4. `post /pools/<pool id>/actions/create_vm sync=true --data @body.json` → new VM id.
-5. **`vifs` adds to the template's VIF instead of replacing it.** List them
-   (`get /vifs ... filter='$VM:<id>'`), `delete /vifs/<id>` the one on the wrong network,
-   then start the VM. The guest's interface is then `enX1` and takes DHCP normally.
+   - `device:"0"` replaces the template's VIF. Without `device`, the VIF is added next to it and
+     the VM gets two.
+   - `destroy_cloud_config_vdi:true` makes XO unplug and delete the `XO CloudConfigDrive` disk
+     shortly after the first boot (cloud-init has read it by then, and is disabled after its
+     run). XO ignores it without `boot:true`, so a VM created with `boot:false` keeps the disk.
+4. `post /pools/<pool id>/actions/create_vm sync=true --data @body.json` → new VM id. This also
+   starts the VM.
+5. Check that it has one VIF, on the right network (`get /vifs ... filter='$VM:<id>'`).
 6. cloud-init installs everything and reboots once (about four minutes). Poll
    `get /vms/<id> fields=mainIpAddress,power_state` until an address appears, then SSH in.
 7. Verify the build: `cloud-init status --long` reports disabled and
    `/etc/cloud/cloud-init.disabled` exists, `docker --version` works, `uname -r` is 6.12,
    `systemctl --failed` is empty, and the `dnf-upgrade`, `maintenance-reboot` and
-   `docker-prune` timers are enabled.
+   `docker-prune` timers are enabled. `get /vms/<id>/vdis` lists only the system disk; if the
+   config drive is still there after 10 minutes, XO's removal failed: tell the owner and offer
+   to delete it.
 8. Tell the owner the VM is not in a backup job yet.
 
 ## Cloud-config template (XO web UI copy of `user-data.yaml`)
