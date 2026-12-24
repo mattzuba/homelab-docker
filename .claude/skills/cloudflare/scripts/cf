@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Cloudflare API v4. Usage:
+#   cf <method> <path> [key=value ...] [--data JSON]
+#   cf tunnel-dns          read-only report: tunnel CNAMEs vs tunnels, flags stale ones
+#   cf ids                 print the zone and account IDs in use
+# Path shortcuts (anything starting with / is used as is):
+#   zone/<p>  /zones/<zone id>/<p>          (dns_records, settings, ...)
+#   acct/<p>  /accounts/<account id>/<p>    (cfd_tunnel, access/apps, ...)
+. "$(dirname "$(readlink -f "$0")")/../../../lib/homelab.sh"
+usage() { sed -n '2,8p' "$0" | sed 's/^# //'; printf '%s\n' "$hl_usage_common"; exit 1; }
+[[ $# -ge 1 ]] || usage
+hl_load_env; hl_require CF_ZONE
+
+base=https://api.cloudflare.com/client/v4
+# Separate assignment, so a missing secret stops the script (set -e) instead of sending an empty header.
+token=$(hl_secret cloudflare-api-token CF_API_TOKEN)
+auth="header = $(hl_curl_quote "Authorization: Bearer $token")"; unset token
+api() { hl_request "$base" "$auth" "$@"; }
+
+# Zone and account IDs: from homelab.local.env when set, else looked up from the zone name.
+resolve_ids() {
+  [[ -n ${CF_ZONE_ID:-} && -n ${CF_ACCOUNT_ID:-} ]] && return 0
+  local z
+  z=$(api get /zones name="$CF_ZONE") || exit 1
+  CF_ZONE_ID=${CF_ZONE_ID:-$(jq -r '.result[0].id // empty' <<<"$z")}
+  CF_ACCOUNT_ID=${CF_ACCOUNT_ID:-$(jq -r '.result[0].account.id // empty' <<<"$z")}
+  [[ -n $CF_ZONE_ID && -n $CF_ACCOUNT_ID ]] \
+    || hl_die "Zone '$CF_ZONE' not visible to this token (it needs Zone: Read on the zone)."
+}
+
+# all <path> [k=v ...] : every page of a list call, as one JSON array of results.
+# Data goes through stdin and files, never argv (one argument is capped at 128 KiB).
+all() {
+  local path=$1; shift
+  local page=1 pages r pages_out=''
+  while :; do
+    r=$(api get "$path" per_page=100 page=$page "$@") || exit 1
+    pages_out+=$(jq -c '.result' <<<"$r")$'\n'
+    pages=$(jq -r '.result_info.total_pages // 1' <<<"$r")
+    ((page >= pages)) && break
+    page=$((page + 1))
+  done
+  jq -cs 'add // []' <<<"$pages_out"
+}
+
+tunnel_dns() {
+  resolve_ids
+  local dns tunnels apps
+  dns=$(all "/zones/$CF_ZONE_ID/dns_records" type=CNAME)
+  # Deleted tunnels are listed too (deleted_at set), so a record can be matched to one.
+  tunnels=$(all "/accounts/$CF_ACCOUNT_ID/cfd_tunnel")
+  # Access apps are optional: skipped if they cannot be read (usually no Access permission).
+  apps=$(all "/accounts/$CF_ACCOUNT_ID/access/apps" 2>/dev/null) || apps=null
+  jq -n --slurpfile d <(printf '%s' "$dns") --slurpfile tn <(printf '%s' "$tunnels") \
+        --slurpfile ap <(printf '%s' "$apps") '
+    $d[0] as $dns | $tn[0] as $tunnels | $ap[0] as $apps
+    |
+    ($tunnels | map({key: .id, value: .}) | from_entries) as $t
+    | ($dns | map(select(.content | endswith(".cfargotunnel.com")))) as $td
+    | ($dns | map(.name)) as $names
+    # Access apps by hostname, so a stale record shows the app that goes with it.
+    | ([ ($apps // [])[] | select(.domain != null) | {host: (.domain | split("/")[0]), name, id} ]
+       | group_by(.host) | map({key: .[0].host, value: map({name, id})}) | from_entries) as $byhost
+    | {
+        records: [ $td[] | (.content | rtrimstr(".cfargotunnel.com")) as $tid | $t[$tid] as $tun
+          | { name, record_id: .id, proxied, tunnel_id: $tid, tunnel: $tun.name,
+              access_apps: ($byhost[.name] // []),
+              status: ($tun.status // null), deleted_at: ($tun.deleted_at // null),
+              verdict: (if $tun == null then "stale: no such tunnel"
+                        elif $tun.deleted_at then "stale: tunnel deleted"
+                        elif $tun.status == "inactive" then "check: tunnel never connected"
+                        elif $tun.status == "down" then "check: tunnel down (no connectors)"
+                        else "ok" end) } ] | sort_by((.verdict | startswith("stale") | not), (.verdict | startswith("check") | not), .name),
+        tunnels_without_dns: [ $tunnels[] | select(.deleted_at == null)
+          | select(.id as $id | $td | map(.content) | index($id + ".cfargotunnel.com") | not)
+          | {name, id, status, created_at} ],
+        access_apps_without_dns: (if $apps == null then "skipped (Access apps not readable: check the token has Access read)"
+          else [ $apps[] | select(.domain != null)
+                 | (.domain | split("/")[0]) as $host
+                 | select($names | index($host) | not)
+                 | select(($host | startswith("*.")) | not)
+                 | {name, id, domain, type} ] end)
+      }'
+}
+
+cmd=$1
+case $cmd in
+  tunnel-dns) tunnel_dns; exit ;;
+  ids) resolve_ids; jq -nc --arg z "$CF_ZONE" --arg zid "$CF_ZONE_ID" --arg aid "$CF_ACCOUNT_ID" \
+         '{zone: $z, zone_id: $zid, account_id: $aid}'; exit ;;
+esac
+
+[[ $# -ge 2 ]] || usage
+method=$1 path=$2; shift 2
+case $path in
+  zone/*) resolve_ids; path="/zones/$CF_ZONE_ID/${path#zone/}" ;;
+  acct/*) resolve_ids; path="/accounts/$CF_ACCOUNT_ID/${path#acct/}" ;;
+  /*) ;;
+  *) hl_die "Path must start with /, zone/ or acct/" ;;
+esac
+
+# Calls whose reply is a credential, which redaction cannot recognise: tunnel and
+# connector tokens (.../token), and creating or rolling API tokens.
+p=${path%%\?*}
+[[ $p == */token ]] && hl_die "Refused: $p returns a tunnel token. Get it on the host, never here."
+if [[ $p == */tokens* && $p != */tokens/verify && $method != get ]]; then
+  hl_die "Refused: creating or rolling API tokens is done in the dashboard by the owner."
+fi
+for a in "$@"; do [[ $a == --raw ]] && hl_die "--raw is not supported for Cloudflare (replies can hold credentials)."; done
+
+api "$method" "$path" "$@"

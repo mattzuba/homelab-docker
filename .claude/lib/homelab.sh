@@ -122,15 +122,18 @@ hl_request() {
   [[ "${HL_INSECURE:-0}" == 1 ]] && tls=(--insecure)
 
   local tmp code
-  tmp=$(mktemp); trap 'rm -f "$tmp"' RETURN
+  tmp=$(mktemp)
+  # RETURN traps are global: clear it on first run so callers' returns don't re-fire it.
+  trap 'rm -f "${tmp:-}"; trap - RETURN' RETURN
   code=$(curl -sS -o "$tmp" -w '%{http_code}' -X "${method^^}" "${tls[@]}" \
     --config <(printf '%s\n' "$auth") \
     -H 'Accept: application/json' -H 'Content-Type: application/json' \
-    "${extra[@]}" "${data[@]}" --max-time "${HL_TIMEOUT:-60}" "$url") || hl_die "curl failed for ${method^^} $path"
+    "${extra[@]}" "${data[@]}" --max-time "${HL_TIMEOUT:-60}" "$url") || { rm -f "$tmp"; hl_die "curl failed for ${method^^} $path"; }
 
   if [[ $code != 2?? ]]; then
     printf 'HTTP %s for %s %s\n' "$code" "${method^^}" "$path" >&2
     hl_redact <"$tmp" | head -c 4000 >&2; echo >&2
+    rm -f "$tmp"
     exit 22
   fi
   if ((raw)); then cat "$tmp"; else hl_redact <"$tmp"; fi
