@@ -12,7 +12,6 @@ IaC for my home lab
 * `pagewatch`: watches a web page and sends ntfy alerts
 * `pocketid`: Pocket ID
 * `rivianmate`: RivianMate
-* `rivolt`: Rivolt
 * `rustdesk`: RustDesk server
 * `vaultwarden`: Vaultwarden
 * `xo`: Xen Orchestra
