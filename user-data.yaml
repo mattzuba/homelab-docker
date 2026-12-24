@@ -180,8 +180,25 @@ write_files:
       ExecStart=/usr/bin/dnf upgrade --assumeyes --releasever=latest
       # Reboot-if-required / restart stale services / health check
       ExecStartPost=/usr/local/bin/check-reboot-livepatch.sh
-      # --releasever=latest leaves a new metadata cache dir every run; don't let it pile up
-      ExecStartPost=/usr/bin/dnf clean all
+      # Free the cache, which lives in RAM (var-cache-dnf.mount). ExecStopPost also runs when
+      # the upgrade fails
+      ExecStopPost=/usr/bin/dnf clean all
+
+  # Keep dnf's cache off the disk: the metadata is downloaded again on every run (100-200 MB),
+  # and those writes were about half of each VM's nightly incremental backup
+  - path: /etc/systemd/system/var-cache-dnf.mount
+    content: |
+      [Unit]
+      Description=dnf cache in RAM
+
+      [Mount]
+      What=tmpfs
+      Where=/var/cache/dnf
+      Type=tmpfs
+      Options=mode=0755,nosuid,nodev,size=1G
+
+      [Install]
+      WantedBy=local-fs.target
 
   - path: /etc/systemd/system/maintenance-reboot.service
     content: |
@@ -353,6 +370,14 @@ runcmd:
   - systemctl enable acme.timer
   - systemctl enable maintenance-reboot.timer
   - systemctl enable docker-prune.timer
+
+  # The login message's update check downloads all dnf metadata again; dnf-upgrade patches nightly
+  - systemctl disable update-motd.timer update-motd.service
+  - truncate -s 0 /var/lib/update-motd/motd
+
+  # Mounted at the reboot below; empty the on-disk cache first or it stays hidden under the mount
+  - dnf clean all
+  - systemctl enable var-cache-dnf.mount
 
   # Disable cloud-init
   - touch /etc/cloud/cloud-init.disabled
