@@ -1,6 +1,6 @@
 ## Intro
 
-This is a Docker Compose setup for the bridge between [Forgejo](https://forgejo.org/) and GitHub: it keeps Forgejo copies of GitHub repos current, and publishes finished agent branches as GitHub pull requests. Also includes Watchtower. It is the first part of a larger agent harness: the design is in [PLAN.md](PLAN.md), the issue labels in [LABELS.md](LABELS.md).
+This is a Docker Compose setup for the bridge between [Forgejo](https://forgejo.org/) and GitHub: it keeps Forgejo copies of GitHub repos current, and publishes finished agent branches as GitHub pull requests. Also includes Watchtower. It is one part of a workflow in which Claude Code works on approved Forgejo issues: the design is in [PLAN.md](PLAN.md), the labels in [LABELS.md](LABELS.md), and the workflow in the [forgejo skill](../.claude/skills/forgejo/SKILL.md).
 
 The stack is one `python:3` container running `bridge.py` (standard library plus git). There is no web UI and nothing is published on the host; it only makes outbound HTTPS requests.
 
@@ -30,11 +30,11 @@ The stack is one `python:3` container running `bridge.py` (standard library plus
        --email $u@noreply.your.tld --random-password --must-change-password=false >/dev/null
    done
    ```
-2. In Forgejo, as an admin, create an access token (Settings > Applications) with the scopes `write:organization`, `write:repository`, `write:issue` and `read:user`. On your workstation, store it with `.claude/lib/hl-secret set forgejo-token` and set `FORGEJO_URL` in `homelab.local.env`
+2. In Forgejo, as an admin, create an access token (Settings > Applications) with the scopes `write:organization`, `write:repository`, `write:issue` and `read:user`. On your workstation, store it with `.claude/lib/hl-secret set forgejo-token` and set `FORGEJO_URL` in `homelab.local.env`. Clear it again after use (`hl-secret clear forgejo-token`): Claude has its own, and shouldn't be able to act as an admin
 3. Create the org with its teams and labels: `./setup.py org ORG`
-4. Create each repo: `./setup.py repo ORG/NAME`. Add `--default-branch master` if that is what GitHub uses, and `--no-actions` until Forgejo has a runner. With Actions on, a PR without any checks can't be promoted by label; with Actions off it can
+4. Create each repo: `./setup.py repo ORG/NAME`. Add `--default-branch master` if that is what GitHub uses, and `--no-actions` until Forgejo has a runner. With Actions on, a PR without any checks can't be promoted by label; with Actions off it can. The whole procedure for an existing GitHub repo is in [converting.md](../.claude/skills/forgejo/converting.md)
 
-Both commands can be run again at any time, for example after editing `labels.json`.
+Both commands can be run again at any time, for example after editing `labels.json`. `./setup.py org ORG --prune` also deletes labels that are no longer in it, which takes them off every issue and PR.
 
 ### Bridge
 
@@ -58,13 +58,9 @@ docker compose exec bridge python /app/bridge.py promote ORG/NAME 12
 
 `--draft` opens it as a draft. `--no-checks-ok` goes ahead when no checks ran at all; pending or failed checks always stop it. Running it again after new commits updates the same GitHub PR.
 
-### Working copies
+### Workstation
 
-```sh
-git clone https://forgejo.your.tld/ORG/NAME.git && cd NAME
-git remote add github https://github.com/OWNER/NAME.git
-git remote set-url --push github no_push
-```
+The `forgejo` skill needs a token of `claude-bot` and a link in `~/.claude/skills`: see Setup in [SKILL.md](../.claude/skills/forgejo/SKILL.md). Pointing an existing checkout at Forgejo is step 3 of [converting.md](../.claude/skills/forgejo/converting.md).
 
 ## Notifications
 

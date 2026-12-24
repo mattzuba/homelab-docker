@@ -1,0 +1,694 @@
+#!/usr/bin/env python3
+"""Forgejo issues, PRs and checks for the repo in the current directory.
+
+Read:
+  status                      server, user, repo and whether it is set up
+  issues [--all] [--label L]  open issues (--all: closed ones too)
+  ready                       issues and PRs labelled agent/ready, in order: go, or why not
+  issue N                     one issue with its settings, dependencies and comments
+  pr N                        one PR with its reviews and comments
+  checks N|SHA [--wait MIN]   check results of a PR or commit; exit 0 green, 1 failed,
+                              3 still running, 4 no checks
+  log N|SHA [--lines N]       the end of each failed job's log
+  survey                      what to know before converting this repo (needs no Forgejo)
+Write (as the bot user):
+  new --title T --body-file F [--label L]... [--depends N]...
+                              create an issue, labelled agent/proposed
+  edit N [--title T] [--body-file F] [--label L]... [--depends N]...
+                              change an issue; an approved one goes back to agent/proposed
+  start N                     check approval and dependencies, then mark it agent/working
+  handback N --body-file F    comment, and return it to the owner as agent/proposed
+  comment N --body-file F
+  open-pr --title T --body-file F [--issue N] [--branch B]
+                              open a PR for a pushed agent/* branch, or update its text
+
+F can be - for standard input. -R ORG/NAME picks another repo. The owner's labels
+(agent/ready, promote/*) can't be set from here.
+
+Settings come from the environment, else homelab.local.env in the repo this script lives in,
+else ~/.config/homelab/homelab.env:
+  FORGEJO_URL        e.g. https://forgejo.example.com
+  FORGEJO_APPROVERS  users whose agent/ready label counts
+  FORGEJO_LOG_CMD    optional, for log: a command that prints {path} from Forgejo's actions_log
+The token is the bot user's: keyring key forgejo-agent-token, or FORGEJO_AGENT_TOKEN.
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.realpath(__file__)), *[".."] * 4))
+ENV_FILES = [os.environ.get("HOMELAB_ENV", ""), os.path.join(ROOT, "homelab.local.env"),
+             os.path.expanduser("~/.config/homelab/homelab.env")]
+READY, WORKING, PROPOSED = "agent/ready", "agent/working", "agent/proposed"
+SETTINGS = ("mode", "model", "effort", "kind", "priority")
+AGENT_BRANCH = re.compile(r"agent/[A-Za-z0-9][A-Za-z0-9._-]*")  # what the bridge publishes
+CLOSING_REF = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b:?\s+"
+                         r"(?:[\w.-]+/[\w.-]+#\d+|#\d+|GH-\d+|https?://\S+/issues/\d+)", re.I)
+EDIT_GRACE = 3  # seconds between a timeline event and the issue's own updated_at
+
+
+def die(message, code=2):
+    print(message, file=sys.stderr)
+    sys.exit(code)
+
+
+def setting(name, required=True):
+    if os.environ.get(name):
+        return os.environ[name]
+    for path in ENV_FILES:
+        if path and os.path.isfile(path):
+            with open(path, encoding="utf-8") as handle:
+                found = re.search(rf"^{name}=(.+)$", handle.read(), re.M)
+            if found:
+                return found.group(1).strip().strip("\"'")
+    if required:
+        die(f"{name} is not set (homelab.local.env, see homelab.env.example)")
+    return ""
+
+
+def git(*args, check=True):
+    done = subprocess.run(["git", *args], capture_output=True, text=True, errors="replace")
+    if check and done.returncode:
+        die(f"git {args[0]}: {done.stderr.strip()}")
+    return done.stdout.strip()
+
+
+# --- API -------------------------------------------------------------------
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # a redirect would carry the token along
+
+
+class Forgejo:
+    def __init__(self):
+        self.url = setting("FORGEJO_URL").rstrip("/")
+        self.token = os.environ.get("FORGEJO_AGENT_TOKEN") or self.stored_token()
+        self.opener = urllib.request.build_opener(NoRedirect)
+        self.user = None
+
+    @staticmethod
+    def stored_token():
+        try:
+            found = subprocess.run(
+                ["secret-tool", "lookup", "service", "homelab", "key", "forgejo-agent-token"],
+                capture_output=True, text=True).stdout.strip()
+        except FileNotFoundError:
+            found = ""
+        return found or die("The bot user's token (forgejo-agent-token) is not in the keyring. "
+                            "See Setup in the forgejo skill.")
+
+    def call(self, method, path, body=None, missing_ok=False):
+        if method != "GET":
+            self.check_writer()
+        request = urllib.request.Request(
+            self.url + "/api/v1" + path, method=method,
+            data=None if body is None else json.dumps(body).encode(),
+            headers={"Authorization": f"token {self.token}", "Content-Type": "application/json",
+                     "User-Agent": "homelab-fj"})
+        try:
+            with self.opener.open(request, timeout=30) as response:
+                data = response.read()
+                return json.loads(data) if data else {}
+        except urllib.error.HTTPError as error:
+            if error.code == 404 and missing_ok:
+                return None
+            die(f"{method} {path}: HTTP {error.code} "
+                f"{error.read().decode(errors='replace')[:300]}")
+        except (OSError, ValueError) as error:
+            die(f"{method} {path}: {error}")
+
+    def pages(self, path):
+        found, page = [], 1
+        while True:
+            batch = self.call("GET", f"{path}{'&' if '?' in path else '?'}limit=50&page={page}")
+            if not batch:
+                return found
+            found += batch
+            page += 1
+
+    def whoami(self):
+        self.user = self.user or self.call("GET", "/user")
+        return self.user
+
+    def check_writer(self):
+        """The approval labels mean nothing if this tool can act as the person who approves."""
+        me = self.whoami()
+        if me.get("is_admin") or me["login"].lower() in approvers():
+            die(f"Refused: this token belongs to {me['login']}, who approves work. "
+                "Store the bot user's token instead.")
+
+
+def approvers():
+    return {name.lower() for name in re.split(r"[\s,]+", setting("FORGEJO_APPROVERS")) if name}
+
+
+def remote_repo(remote="origin"):
+    """(host, owner/name) of a remote."""
+    url = git("remote", "get-url", remote, check=False)
+    found = re.match(r"(?:\w+://)?(?:[^@/]+@)?([^:/]+)(?::\d+(?=/))?[:/]+([^/]+/[^/]+?)(?:\.git)?/?$",
+                     url)
+    return (found.group(1).lower(), found.group(2)) if found else (None, None)
+
+
+class Repo:
+    def __init__(self, api, name=None):
+        self.api = api
+        if not name:
+            host, name = remote_repo()
+            if not name:
+                die("No origin remote here; use -R ORG/NAME")
+            if host == "github.com":
+                die("origin is GitHub: this repo is not converted yet (see converting.md in the "
+                    "forgejo skill)")
+        self.path = f"/repos/{name}"
+        self.info = api.call("GET", self.path, missing_ok=True)
+        if self.info is None:
+            die(f"{name} is not on {api.url}, or this token can't see it")
+        self.name = self.info["full_name"]
+        self.org = self.info["owner"]["login"]
+        self.base = self.info["default_branch"]
+
+    def issue(self, number):
+        found = self.api.call("GET", f"{self.path}/issues/{number}", missing_ok=True)
+        return found or die(f"{self.name} has no #{number}")
+
+    def dependencies(self, number):
+        return self.api.pages(f"{self.path}/issues/{number}/dependencies")
+
+    def open_dependencies(self, number):
+        return [f"{'' if d['repository']['full_name'] == self.name else d['repository']['full_name']}"
+                f"#{d['number']} {d['title']}"
+                for d in self.dependencies(number) if d["state"] == "open"]
+
+    def label_ids(self, names):
+        known = {label["name"]: label["id"] for label in self.api.pages(f"/orgs/{self.org}/labels")
+                 + self.api.pages(f"{self.path}/labels")}
+        for name in names:
+            if name not in known:
+                die(f"No label {name}. There are: {', '.join(sorted(known))}")
+        return [known[name] for name in names]
+
+    def add_labels(self, number, names):
+        """Scopes are exclusive, so a new label replaces the old one of its scope."""
+        if names:
+            self.api.call("POST", f"{self.path}/issues/{number}/labels",
+                          {"labels": self.label_ids(names)})
+
+    def comment(self, number, text):
+        self.api.call("POST", f"{self.path}/issues/{number}/comments", {"body": text})
+
+    def add_dependencies(self, number, others):
+        org, name = self.name.split("/")
+        for other in others:
+            self.api.call("POST", f"{self.path}/issues/{number}/dependencies",
+                          {"owner": org, "repo": name, "index": other})
+
+
+def settings_only(names):
+    """agent/* and promote/* say where an issue is, and two of them are the owner's decisions."""
+    for name in names:
+        if name.split("/")[0] in ("agent", "promote"):
+            die(f"Refused: {name} can't be set with --label. agent/ready and promote/* are for the "
+                "owner to add, in Forgejo; start and handback set the others")
+
+
+def labels(issue):
+    return [label["name"] for label in issue["labels"]]
+
+
+def scoped(issue):
+    """{'model': 'opus', ...} for the labels that say how to work on an issue."""
+    found = dict(name.split("/", 1) for name in labels(issue) if "/" in name)
+    return {scope: found[scope] for scope in SETTINGS if scope in found}
+
+
+def when(text):
+    return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
+def not_approved(repo, issue):
+    """Why this issue may not be worked on, or None if an approver's agent/ready stands."""
+    have = labels(issue)
+    if READY not in have and WORKING not in have:
+        return "not approved: no agent/ready label"
+    events = repo.api.pages(f"{repo.path}/issues/{issue['number']}/timeline")
+    added = [(i, e) for i, e in enumerate(events)
+             if e["type"] == "label" and (e["label"] or {}).get("name") == READY and e["body"] == "1"]
+    if not added:
+        return "not approved: agent/ready was never added"
+    index, approval = added[-1]
+    who = approval["user"]["login"]
+    if who.lower() not in approvers():
+        return f"not approved: agent/ready was added by {who}"
+    for event in events[index + 1:]:
+        by = event["user"]["login"]
+        name = (event["label"] or {}).get("name", "") if event["type"] == "label" else ""
+        if name == PROPOSED and event["body"] == "1":
+            return "handed back since it was approved"
+        if by.lower() in approvers():
+            if name == READY:
+                return "the approval was taken back"
+            continue
+        what = {"change_title": "title", "remove_dependency": "a dependency was removed"}.get(
+            event["type"]) or (name.split("/")[0] in SETTINGS and name)
+        if what:
+            return f"changed by {by} since it was approved ({what})"
+    # An edit of the text leaves no event, only a newer updated_at, and not who did it. Later
+    # activity moves updated_at on, so this can't see every edit; cmd_edit withdraws approval.
+    last = max(max(when(e["created_at"]), when(e["updated_at"])) for e in events)
+    if when(issue["updated_at"]) > last + EDIT_GRACE:
+        return "its text was edited since it was approved"
+    return None
+
+
+# --- output ----------------------------------------------------------------
+
+def line(issue):
+    kind = "PR " if issue.get("pull_request") else ""
+    state = "" if issue["state"] == "open" else f" ({issue['state']})"
+    return f"{kind}#{issue['number']}{state} {issue['title']}  [{', '.join(labels(issue))}]"
+
+
+def author(user):
+    name = (user or {}).get("login", "?")
+    return f"{name} (owner)" if name.lower() in approvers() else name
+
+
+def quoted(text):
+    """Text people wrote, marked on every line so it can't pass for this tool's own output."""
+    return "\n".join(f"| {each}" for each in (text or "").splitlines())
+
+
+def show_comments(repo, number):
+    for comment in repo.api.pages(f"{repo.path}/issues/{number}/timeline"):
+        if comment["type"] == "comment" and comment["body"]:
+            print(f"\n--- comment by {author(comment['user'])}, {comment['created_at']}\n"
+                  f"{quoted(comment['body'])}")
+
+
+# --- commands --------------------------------------------------------------
+
+def cmd_status(api, args):
+    me = api.whoami()
+    print(f"server     {api.url} (Forgejo {api.call('GET', '/version')['version']})")
+    print(f"user       {me['login']}"
+          + ("  WRONG: this is an approver or admin, use the bot user"
+             if me.get("is_admin") or me["login"].lower() in approvers() else ""))
+    print(f"approvers  {', '.join(sorted(approvers()))}")
+    print(f"logs       {'ok' if setting('FORGEJO_LOG_CMD', False) else 'FORGEJO_LOG_CMD not set'}")
+    repo = Repo(api, args.repo)
+    print(f"repo       {repo.name}, default branch {repo.base}")
+    if repo.info.get("empty"):
+        print("           EMPTY: the bridge has not synced it yet")
+    else:
+        head = api.call("GET", f"{repo.path}/branches/{urllib.parse.quote(repo.base, safe='')}")
+        print(f"           at {head['commit']['id']}")
+    print(f"actions    {'on' if repo.info['has_actions'] else 'off (PRs can be promoted without checks)'}")
+    have = {label["name"] for label in api.pages(f"/orgs/{repo.org}/labels")}
+    with open(os.path.join(ROOT, "agents", "labels.json"), encoding="utf-8") as handle:
+        want = {label["name"] for label in json.load(handle)}
+    print(f"labels     {'ok' if want <= have else 'missing: ' + ', '.join(sorted(want - have))}"
+          + (f"; no longer used: {', '.join(sorted(have - want))}" if have - want else ""))
+    host, name = remote_repo("github")
+    if not args.repo:
+        print(f"github     {name if host == 'github.com' else 'no github remote'}")
+
+
+def cmd_issues(api, args):
+    repo = Repo(api, args.repo)
+    query = {"type": "issues", "state": "all" if args.all else "open"}
+    if args.label:
+        query["labels"] = ",".join(args.label)
+    for issue in api.pages(f"{repo.path}/issues?{urllib.parse.urlencode(query)}"):
+        print(line(issue))
+
+
+def cmd_ready(api, args):
+    repo = Repo(api, args.repo)
+    query = urllib.parse.urlencode({"state": "open", "labels": READY})
+    rank = {"high": 0, "low": 2}
+    found = [i for i in api.pages(f"{repo.path}/issues?{query}") if READY in labels(i)]
+    found.sort(key=lambda i: (rank.get(scoped(i).get("priority"), 1), i["number"]))
+    for issue in found:
+        waiting = repo.open_dependencies(issue["number"])
+        verdict = not_approved(repo, issue) or (waiting and f"waits for {'; '.join(waiting)}") or "go"
+        print(f"{line(issue)}\n    {verdict}")
+    if not found:
+        print("Nothing is labelled agent/ready.")
+
+
+def cmd_issue(api, args):
+    repo = Repo(api, args.repo)
+    issue = repo.issue(args.number)
+    print(f"{line(issue)}\n{issue['html_url']}\nby {author(issue['user'])}, {issue['created_at']}")
+    print(f"approval: {not_approved(repo, issue) or 'approved'}")
+    for dependency in repo.dependencies(args.number):
+        print(f"depends on: {line(dependency)} ({dependency['state']})")
+    print(f"\n{quoted(issue['body'])}")
+    show_comments(repo, args.number)
+
+
+def cmd_pr(api, args):
+    repo = Repo(api, args.repo)
+    pull = api.call("GET", f"{repo.path}/pulls/{args.number}", missing_ok=True) \
+        or die(f"{repo.name} has no PR #{args.number}")
+    print(f"{line({**pull, 'pull_request': True})}\n{pull['html_url']}\n"
+          f"{pull['head']['label']} -> {pull['base']['ref']}, head {pull['head']['sha']}, "
+          f"{'mergeable' if pull['mergeable'] else 'NOT mergeable (conflicts?)'}\n\n{quoted(pull['body'])}")
+    for review in api.pages(f"{repo.path}/pulls/{args.number}/reviews"):
+        if review["state"] == "PENDING":
+            continue
+        print(f"\n--- review by {author(review['user'])}: {review['state']}"
+              f"{' (stale)' if review['stale'] else ''}, {review['submitted_at']}\n{quoted(review['body'])}")
+        for note in api.call("GET",
+                             f"{repo.path}/pulls/{args.number}/reviews/{review['id']}/comments") or []:
+            print(f"  {note['path']}:{note['position'] or note['original_position']}"
+                  f"{' (resolved)' if note.get('resolver') else ''}\n{quoted(note['body'])}")
+    show_comments(repo, args.number)
+
+
+def commit_of(repo, ref):
+    if ref.isdigit() and len(ref) < 7:
+        pull = repo.api.call("GET", f"{repo.path}/pulls/{ref}", missing_ok=True)
+        return pull["head"]["sha"] if pull else die(f"{repo.name} has no PR #{ref}")
+    return git("rev-parse", ref)
+
+
+def cmd_checks(api, args):
+    repo = Repo(api, args.repo)
+    commit = commit_of(repo, args.ref)
+    deadline = time.time() + args.wait * 60
+    started = time.time()
+    while True:
+        status = api.call("GET", f"{repo.path}/commits/{commit}/status")
+        statuses = status["statuses"] or []
+        state = status["state"] if statuses else "none"
+        # Checks take a moment to appear after a push.
+        settling = state == "none" and repo.info["has_actions"] and time.time() - started < 60
+        if (state != "pending" and not settling) or time.time() >= deadline:
+            break
+        time.sleep(10)
+    print(f"{commit[:10]}: {state}")
+    for each in statuses:
+        print(f"  {each['status']:8} {each['context']}  {api.url}{each['target_url']}"
+              if each["target_url"].startswith("/") else
+              f"  {each['status']:8} {each['context']}  {each['target_url']}")
+    if state == "none" and not repo.info["has_actions"]:
+        print("  Actions are off for this repo.")
+    sys.exit({"success": 0, "warning": 0, "pending": 3, "none": 4}.get(state, 1))
+
+
+def cmd_log(api, args):
+    command = setting("FORGEJO_LOG_CMD")
+    repo = Repo(api, args.repo)
+    commit = commit_of(repo, args.ref)
+    failed = []
+    # The newest tasks come first; a commit's are close to the top.
+    for page in range(1, 11):
+        batch = (api.call("GET", f"{repo.path}/actions/tasks?limit=50&page={page}")
+                 .get("workflow_runs") or [])
+        failed += [t for t in batch if t["head_sha"] == commit and t["status"] == "failure"]
+        if not batch or (failed and all(t["head_sha"] != commit for t in batch)):
+            break
+    if not failed:
+        print(f"No failed jobs on {commit[:10]}.")
+    for task in failed:
+        number = int(task["id"])
+        path = f"{repo.name}/{number % 256:02x}/{number}.log.zst"
+        if not re.fullmatch(r"[\w./-]+", path):
+            die(f"unexpected log path {path}")
+        fetched = subprocess.run([part.replace("{path}", path) for part in shlex.split(command)],
+                                 capture_output=True)
+        if fetched.returncode:
+            die(f"log of job {task['name']}: {fetched.stderr.decode(errors='replace').strip()[-300:]}")
+        text = subprocess.run(["zstd", "-dcq"], input=fetched.stdout, capture_output=True,
+                              check=True).stdout.decode(errors="replace")
+        lines = [re.sub(r"^\S+Z ", "", each) for each in text.splitlines()]
+        skipped = max(0, len(lines) - args.lines)
+        print(f"=== {task['workflow_id']} / {task['name']} (run {task['run_number']})"
+              + (f", last {args.lines} of {len(lines)} lines" if skipped else ""))
+        print("\n".join(lines[skipped:]))
+
+
+def body_from(path):
+    if path == "-":
+        return sys.stdin.read()
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
+
+
+def cmd_new(api, args):
+    settings_only(args.label)
+    repo = Repo(api, args.repo)
+    # Everything that can be wrong is checked first, so a failure leaves no half-made issue.
+    ids = repo.label_ids([PROPOSED, *args.label])
+    body = body_from(args.body_file)
+    for number in args.depends:
+        repo.issue(number)
+    issue = api.call("POST", f"{repo.path}/issues",
+                     {"title": args.title, "body": body, "labels": ids})
+    repo.add_dependencies(issue["number"], args.depends)
+    print(f"#{issue['number']} {issue['html_url']}")
+
+
+def cmd_edit(api, args):
+    settings_only(args.label)
+    repo = Repo(api, args.repo)
+    had = labels(repo.issue(args.number))
+    change = {}
+    if args.title:
+        change["title"] = args.title
+    if args.body_file:
+        change["body"] = body_from(args.body_file)
+    repo.label_ids(args.label)  # refuse bad input before changing anything
+    for number in args.depends:
+        repo.issue(number)
+    if READY in had or WORKING in had:
+        repo.add_labels(args.number, [PROPOSED])
+    if change:
+        api.call("PATCH", f"{repo.path}/issues/{args.number}", change)
+    repo.add_labels(args.number, args.label)
+    repo.add_dependencies(args.number, args.depends)
+    print(line(repo.issue(args.number)))
+
+
+def cmd_start(api, args):
+    repo = Repo(api, args.repo)
+    issue = repo.issue(args.number)
+    if issue["state"] != "open":
+        die(f"#{args.number} is closed", 1)
+    reason = not_approved(repo, issue)
+    if reason:
+        die(f"#{args.number}: {reason}. The owner has to add agent/ready (again).", 1)
+    waiting = repo.open_dependencies(args.number)
+    if waiting:
+        die(f"#{args.number} waits for {'; '.join(waiting)}", 1)
+    resumed = WORKING in labels(issue)
+    if not resumed:
+        repo.add_labels(args.number, [WORKING])
+    chosen = scoped(issue)
+    is_pull = bool(issue.get("pull_request"))
+    chosen.setdefault("mode", "review" if is_pull else "implement")
+    print(json.dumps({
+        "number": args.number, "title": issue["title"], "resumed": resumed,
+        "mode": chosen["mode"], "model": chosen.get("model"), "effort": chosen.get("effort"),
+        "kind": chosen.get("kind"), "base": f"origin/{repo.base}",
+        **({"branch": branch_name(args.number, issue["title"])}
+           if chosen["mode"] == "implement" and not is_pull else {})}, indent=1))
+
+
+def branch_name(number, title):
+    title = re.sub(r"^\[([^\]]+)\]", r"\1", title.lower())
+    words = re.sub(r"[^a-z0-9]+", "-", title).strip("-")[:40].rpartition("-")
+    slug = words[0] if len(words[2]) < 4 and words[0] else "".join(words)
+    return f"agent/{number}-{slug}".rstrip("-")
+
+
+def cmd_handback(api, args):
+    repo = Repo(api, args.repo)
+    repo.comment(args.number, body_from(args.body_file))
+    repo.add_labels(args.number, [PROPOSED])
+    print(line(repo.issue(args.number)))
+
+
+def cmd_comment(api, args):
+    repo = Repo(api, args.repo)
+    repo.comment(args.number, body_from(args.body_file))
+    print(f"commented on #{args.number}")
+
+
+def check_commits(api, base, branch):
+    """The rules the bridge applies when it publishes, checked while they are easy to fix."""
+    host = urllib.parse.urlsplit(api.url).hostname or ""
+    domain = host.split(".", 1)[1] if host.count(".") > 1 else host
+    shas = git("log", "--format=%H", f"origin/{base}..{branch}").split()
+    if not shas:
+        die(f"{branch} has nothing that origin/{base} does not")
+    for sha in shas:
+        *emails, message = git("log", "-1", "--format=%ae%x00%ce%x00%B", sha).split("\0", 2)
+        if any(f".{email.rpartition('@')[2].lower()}".endswith(f".{domain}") for email in emails):
+            die(f"commit {sha[:10]} has an email on the Forgejo server's domain; the bridge "
+                "would refuse it")
+        found = CLOSING_REF.search(message)
+        if found:
+            die(f"commit {sha[:10]} says \"{found.group()}\", which could close an unrelated "
+                "GitHub issue; put it in the PR text instead")
+
+
+def cmd_open_pr(api, args):
+    repo = Repo(api, args.repo)
+    branch = args.branch or git("branch", "--show-current")
+    if not AGENT_BRANCH.fullmatch(branch):
+        die(f"{branch or 'this'} is not an agent/<name> branch; the bridge publishes nothing else")
+    git("fetch", "--quiet", "origin", repo.base)
+    pushed = git("ls-remote", "origin", f"refs/heads/{branch}").split()
+    if not pushed or pushed[0] != git("rev-parse", branch):
+        die(f"push {branch} to origin first: git push -u origin {branch}")
+    check_commits(api, repo.base, branch)
+    body = body_from(args.body_file).strip()
+    if args.issue and not re.search(rf"\bcloses #{args.issue}\b", body, re.I):
+        body += f"\n\nCloses #{args.issue}"
+    existing = [p for p in api.pages(f"{repo.path}/pulls?state=open")
+                if p["head"]["ref"] == branch and p["head"]["repo"]["full_name"] == repo.name]
+    if existing:
+        pull = api.call("PATCH", f"{repo.path}/pulls/{existing[0]['number']}",
+                        {"title": args.title, "body": body})
+    else:
+        pull = api.call("POST", f"{repo.path}/pulls",
+                        {"title": args.title, "body": body, "head": branch, "base": repo.base})
+    print(f"{'updated' if existing else 'opened'} #{pull['number']} {pull['html_url']}")
+
+
+# --- survey: read-only facts about a repo that is still on GitHub ----------
+
+def cmd_survey(_api, _args):
+    top = git("rev-parse", "--show-toplevel")
+    os.chdir(top)
+    host, name = remote_repo()
+    print(f"origin            {host}/{name}")
+    print(f"other remotes     {' '.join(r for r in git('remote').split() if r != 'origin') or 'none'}")
+    symref = git("ls-remote", "--symref", "origin", "HEAD", check=False)
+    default = re.search(r"refs/heads/(\S+)\s+HEAD", symref)
+    print(f"default branch    {default.group(1) if default else '? (origin not reachable)'}")
+    heads = git("ls-remote", "--heads", "origin", check=False).splitlines()
+    tags = [t for t in git("ls-remote", "--tags", "origin", check=False).splitlines()
+            if not t.endswith("^{}")]
+    print(f"on origin         {len(heads)} branches, {len(tags)} tags "
+          "(only the default branch is synced to Forgejo)")
+
+    print(f"uncommitted       {len(git('status', '--porcelain').splitlines())} files, "
+          f"{len(git('stash', 'list').splitlines())} stashes")
+    local = [b for b in git("for-each-ref", "--format=%(refname:short)", "refs/heads").split()
+             if git("log", "-1", "--format=%h", b, "--not", "--remotes", check=False)]
+    print(f"unpushed branches {' '.join(local) or 'none'}")
+    print(f"other worktrees   {len(git('worktree', 'list').splitlines()) - 1}")
+    size = re.search(r"size-pack: (.+)", git("count-objects", "-vH"))
+    print(f"packed size       {size.group(1) if size else '?'} "
+          "(over 100 MB may not fit through a proxy in one push)")
+
+    tracked = git("ls-files", "-z").split("\0")
+    lfs = [f for f in tracked if os.path.basename(f) == ".gitattributes"
+           and "filter=lfs" in read(f)]
+    print(f"LFS               {'YES, in ' + ' '.join(lfs) if lfs else 'no'}")
+    modules = re.findall(r"url\s*=\s*(\S+)", read(".gitmodules"))
+    print(f"submodules        {' '.join(modules) or 'none'}"
+          + ("  RELATIVE URLs break on Forgejo" if any(m.startswith(".") for m in modules) else ""))
+    signing = git("config", "commit.gpgsign", check=False) == "true"
+    print(f"signed commits    {'configured here' if signing else 'not configured here'}")
+    print(f"agent files       {' '.join(f for f in ('CLAUDE.md', 'AGENTS.md', '.worktreeinclude') if f in tracked) or 'none'}")
+
+    print("\nworkflows (every one of them will run on the Forgejo runner)")
+    flows = [f for f in tracked if re.fullmatch(r"\.(github|forgejo|gitea)/workflows/[^/]+\.ya?ml", f)]
+    for path in flows:
+        text = re.sub(r"(^|\s)#.*", "", read(path))
+        top_level = re.split(r"^jobs:", text, flags=re.M)[0]
+        triggers = re.findall(r"\b(push|pull_request_target|pull_request|schedule|release|"
+                              r"workflow_dispatch|workflow_run|workflow_call)\b", top_level)
+        uses = sorted(set(re.findall(r"secrets\.(\w+)", text)) - {"GITHUB_TOKEN"})
+        runs_on = sorted({r.strip() for r in re.findall(r"runs-on:\s*(.+)", text)})
+        print(f"  {path}\n    on: {', '.join(dict.fromkeys(triggers))}; runs-on: {', '.join(runs_on)}")
+        if uses:
+            print(f"    secrets: {', '.join(uses)}")
+        notes = [note for pattern, note in (
+            (r"id-token:\s*write", "cloud sign-in (id-token)"),
+            (r"^\s*environment:", "deployment environment"),
+            (r"\bgh (?!\w*-)\w+|api\.github\.com|actions/github-script", "GitHub API"),
+            (r"uses:\s*\./", "local actions"),
+            (r"^\s*services:", "service containers"),
+            (r"ghcr\.io|docker push|build-push-action", "container registry"),
+            (r"actions/cache|cache:\s", "cache")) if re.search(pattern, text, re.M)]
+        if notes:
+            print(f"    uses: {', '.join(notes)}")
+    if not flows:
+        print("  none: leave Actions off, or add a checks workflow")
+
+    ignored = [f for f in git("ls-files", "-oi", "--exclude-standard", "--directory").splitlines()
+               if not f.endswith("/")]
+    print("\ngit-ignored files (candidates for .worktreeinclude; not directories)")
+    print("\n".join(f"  {f}" for f in ignored[:30]) or "  none")
+    if len(ignored) > 30:
+        print(f"  ... and {len(ignored) - 30} more")
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+    except OSError:
+        return ""
+
+
+# --- command line ----------------------------------------------------------
+
+def main():
+    if len(sys.argv) == 1 or sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__)
+        return
+    parser = argparse.ArgumentParser(prog="fj", usage="fj COMMAND ... (fj --help lists them)")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def command(name, action, *arguments):
+        sub = commands.add_parser(name)
+        sub.add_argument("-R", dest="repo", metavar="ORG/NAME")
+        for flags, options in arguments:
+            sub.add_argument(*flags, **options)
+        sub.set_defaults(action=action)
+
+    def arg(*flags, **options):
+        return flags, options
+
+    number = arg("number", type=int)
+    title = arg("--title", required=True)
+    body = arg("--body-file", required=True)
+    label = arg("--label", action="append", default=[])
+    depends = arg("--depends", action="append", type=int, default=[])
+    command("status", cmd_status)
+    command("issues", cmd_issues, arg("--all", action="store_true"), label)
+    command("ready", cmd_ready)
+    command("issue", cmd_issue, number)
+    command("pr", cmd_pr, number)
+    command("checks", cmd_checks, arg("ref"), arg("--wait", type=float, default=0))
+    command("log", cmd_log, arg("ref"), arg("--lines", type=int, default=80))
+    command("survey", cmd_survey)
+    command("new", cmd_new, title, body, label, depends)
+    command("edit", cmd_edit, number, arg("--title"), arg("--body-file"), label, depends)
+    command("start", cmd_start, number)
+    command("handback", cmd_handback, number, body)
+    command("comment", cmd_comment, number, body)
+    command("open-pr", cmd_open_pr, title, body, arg("--issue", type=int), arg("--branch"))
+    args = parser.parse_args()
+    args.action(None if args.command == "survey" else Forgejo(), args)
+
+
+if __name__ == "__main__":
+    main()

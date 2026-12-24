@@ -3,7 +3,7 @@
 
 Forgejo's default branch is only ever fast-forwarded from GitHub, and only branches named
 agent/* are ever pushed to GitHub. Neither push is ever forced; an agent/* branch is deleted, on
-both sides, once its GitHub PR has merged. This is the only part of the agent harness that holds
+both sides, once its GitHub PR has merged. This is the only part of the agent workflow that holds
 GitHub tokens.
 
 Each pass also handles the promote/* labels: promote/ready and promote/draft publish a Forgejo PR
