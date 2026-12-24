@@ -115,7 +115,7 @@ Type=ext4
 Options=_netdev,rw,x-systemd.requires=iscsid.service
 
 [Install]
-WantedBy=remote-fs.target
+WantedBy=multi-user.target
 EOF
 sudo systemctl daemon-reload
 sudo systemctl enable --now mnt-media.mount
@@ -126,7 +126,7 @@ Once `findmnt` shows the disk, make docker depend on it, so Frigate can't start 
 
 ```shell
 sudo install -m 0755 -d /etc/systemd/system/docker.service.d
-sudo tee /etc/systemd/system/docker.service.d/media.conf > /dev/null <<'EOF'
+sudo tee /etc/systemd/system/docker.service.d/override.conf > /dev/null <<'EOF'
 [Unit]
 Requires=mnt-media.mount
 After=mnt-media.mount
