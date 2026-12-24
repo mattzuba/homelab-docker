@@ -56,6 +56,7 @@ prompt). Load the skill for the system at hand:
 | `unifi` | Gateway, switches, APs, clients, VLANs, DHCP reservations, firewall, local DNS | UniFi Network (official + internal) |
 | `home-assistant` | Entities, automations, registries, integrations, HA OS supervisor | HA REST + WebSocket |
 | `adguard` | DNS filtering, query log, rewrites, clients; unbound behind it | AdGuard Home `/control` |
+| `cloudflare` | Public DNS records, tunnels and their health, Access apps; stale-record cleanup | Cloudflare API v4 |
 
 `.claude/lib/hl-secret status` shows which credentials are stored. If a wrapper reports a
 missing secret or setting, give Matt that skill's "Setup" steps.
@@ -174,5 +175,8 @@ Needs Matt (no tooling for these in a Claude session):
   local edits back into the repo rather than overwriting them.
 - After a pull: `sudo docker compose up -d` in the service directory, then check
   `sudo docker compose ps` for health.
+- Tearing down a tunnelled service leaves its public DNS records (and sometimes the tunnel and
+  an Access app) behind: run the `cloudflare` skill's `cf tunnel-dns` afterwards and offer to
+  remove what it flags.
 - Run compose commands from the service directory; the included common files resolve `.env` and
   `cloudflared.yaml` relative to it.
