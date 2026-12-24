@@ -84,7 +84,8 @@ variable. Use `-o BatchMode=yes -o ConnectTimeout=6` when looping over hosts.
 Every VM is AL2023 built from `user-data.yaml`, which is the source of truth for host config.
 It sets up: the admin user with Matt's key, Docker CE + compose plugin, XCP-ng guest tools,
 kernel 6.12 with live patching, acme.sh under `/root/.acme.sh`, Docker `live-restore`, a 500M
-journal cap, then disables cloud-init and reboots.
+journal cap, dnf's cache in RAM (`var-cache-dnf.mount`; written to disk it was about half of each
+VM's nightly backup), then disables cloud-init and reboots.
 
 - **Patching is automatic**: `dnf-upgrade.timer` runs nightly and calls
   `/usr/local/bin/check-reboot-livepatch.sh`, which restarts stale services, verifies them and
