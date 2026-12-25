@@ -10,7 +10,7 @@ Read:
   checks N|SHA [--wait MIN]   check results of a PR or commit; exit 0 green, 1 failed,
                               3 still running, 4 no checks
   log N|SHA [--lines N]       the end of each failed job's log
-  survey                      what to know before converting this repo (needs no Forgejo)
+  survey                      what to know before converting this repo, and what prevents it
 Write (as the bot user):
   new --title T --body-file F [--label L]... [--depends N]...
                               create an issue, labelled agent/proposed
@@ -21,6 +21,12 @@ Write (as the bot user):
   comment N --body-file F
   open-pr --title T --body-file F [--issue N] [--branch B]
                               open a PR for a pushed agent/* branch, or update its text
+Set up (as the provisioner user, which can only create repos and manage those):
+  convert [--wait MIN]        put Forgejo in front of this GitHub repo: create it there, wait for
+                              the bridge to fill it, then point this checkout at it. Safe to run
+                              again; in another checkout of a converted repo it only does the last
+  unconvert                   point this checkout back at GitHub and archive the Forgejo repo
+  actions on|off              turn Forgejo Actions on or off for this repo
 
 F can be - for standard input. -R ORG/NAME picks another repo. The owner's labels
 (agent/ready, promote/*) can't be set from here.
@@ -30,7 +36,9 @@ else ~/.config/homelab/homelab.env:
   FORGEJO_URL        e.g. https://forgejo.example.com
   FORGEJO_APPROVERS  users whose agent/ready label counts
   FORGEJO_LOG_CMD    optional, for log: a command that prints {path} from Forgejo's actions_log
-The token is the bot user's: keyring key forgejo-agent-token, or FORGEJO_AGENT_TOKEN.
+  FORGEJO_ORGS       for convert: GITHUB_OWNER=FORGEJO_ORG pairs, separated by spaces or commas
+Tokens come from the keyring: forgejo-agent-token (the bot user's, or FORGEJO_AGENT_TOKEN) and
+forgejo-provisioner-token (only for the set up commands, or FORGEJO_PROVISIONER_TOKEN).
 """
 import argparse
 import datetime
@@ -48,6 +56,7 @@ import urllib.request
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.realpath(__file__)), *[".."] * 4))
 ENV_FILES = [os.environ.get("HOMELAB_ENV", ""), os.path.join(ROOT, "homelab.local.env"),
              os.path.expanduser("~/.config/homelab/homelab.env")]
+BRIDGE = "bridge"  # the Forgejo user that syncs default branches
 READY, WORKING, PROPOSED = "agent/ready", "agent/working", "agent/proposed"
 SETTINGS = ("mode", "model", "effort", "kind", "priority")
 AGENT_BRANCH = re.compile(r"agent/[A-Za-z0-9][A-Za-z0-9._-]*")  # what the bridge publishes
@@ -90,21 +99,21 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Forgejo:
-    def __init__(self):
+    def __init__(self, role="agent"):
         self.url = setting("FORGEJO_URL").rstrip("/")
-        self.token = os.environ.get("FORGEJO_AGENT_TOKEN") or self.stored_token()
+        self.token = os.environ.get(f"FORGEJO_{role.upper()}_TOKEN") or self.stored_token(role)
         self.opener = urllib.request.build_opener(NoRedirect)
         self.user = None
 
     @staticmethod
-    def stored_token():
+    def stored_token(role):
         try:
             found = subprocess.run(
-                ["secret-tool", "lookup", "service", "homelab", "key", "forgejo-agent-token"],
+                ["secret-tool", "lookup", "service", "homelab", "key", f"forgejo-{role}-token"],
                 capture_output=True, text=True).stdout.strip()
         except FileNotFoundError:
             found = ""
-        return found or die("The bot user's token (forgejo-agent-token) is not in the keyring. "
+        return found or die(f"forgejo-{role}-token is not in the keyring. "
                             "See Setup in the forgejo skill.")
 
     def call(self, method, path, body=None, missing_ok=False):
@@ -145,7 +154,7 @@ class Forgejo:
         me = self.whoami()
         if me.get("is_admin") or me["login"].lower() in approvers():
             die(f"Refused: this token belongs to {me['login']}, who approves work. "
-                "Store the bot user's token instead.")
+                "Store the token of the right bot user instead.")
 
 
 def approvers():
@@ -168,8 +177,8 @@ class Repo:
             if not name:
                 die("No origin remote here; use -R ORG/NAME")
             if host == "github.com":
-                die("origin is GitHub: this repo is not converted yet (see converting.md in the "
-                    "forgejo skill)")
+                die("origin is GitHub: this repo is not converted yet (fj convert; see "
+                    "converting.md in the forgejo skill)")
         self.path = f"/repos/{name}"
         self.info = api.call("GET", self.path, missing_ok=True)
         if self.info is None:
@@ -569,11 +578,86 @@ def cmd_open_pr(api, args):
     print(f"{'updated' if existing else 'opened'} #{pull['number']} {pull['html_url']}")
 
 
-# --- survey: read-only facts about a repo that is still on GitHub ----------
+# --- converting a repo -----------------------------------------------------
 
-def cmd_survey(_api, _args):
-    top = git("rev-parse", "--show-toplevel")
-    os.chdir(top)
+def github_repo(name):
+    """GitHub's own view of a repo: its real name, and whether it is a fork or archived."""
+    try:
+        done = subprocess.run(["gh", "api", f"repos/{name}"], capture_output=True, text=True)
+    except FileNotFoundError:
+        die("gh is not installed; it is needed to look at the repo on GitHub")
+    if done.returncode:
+        die(f"gh can't read {name} on GitHub: {(done.stderr or done.stdout).strip()[:300]}")
+    return json.loads(done.stdout)
+
+
+def github_requires_signatures(name, branch):
+    done = subprocess.run(["gh", "api", f"repos/{name}/rules/branches/{branch}"],
+                          capture_output=True, text=True)
+    return not done.returncode and any(rule.get("type") == "required_signatures"
+                                       for rule in json.loads(done.stdout))
+
+
+def forgejo_org(owner):
+    pairs = dict(pair.lower().split("=", 1) if "=" in pair else (pair.lower(), "")
+                 for pair in re.split(r"[\s,]+", setting("FORGEJO_ORGS", False)) if pair)
+    return pairs.get(owner.lower())
+
+
+def github_remote():
+    """The remote that is GitHub: github in a converted checkout, else origin."""
+    for remote in ("origin", "github"):
+        host, name = remote_repo(remote)
+        if host in ("github.com", "ssh.github.com"):
+            return remote, name
+    return None, None
+
+
+def lfs_files(tracked):
+    return [f for f in tracked if os.path.basename(f) == ".gitattributes"
+            and "filter=lfs" in read(f)]
+
+
+def submodule_urls():
+    return re.findall(r"url\s*=\s*(\S+)", read(".gitmodules"))
+
+
+def has_branch(name):
+    return bool(git("rev-parse", "--verify", "--quiet", f"refs/heads/{name}", check=False))
+
+
+def obstacles(info, remote):
+    """What makes a conversion impossible, or would lose or strand something."""
+    tracked = git("ls-files", "-z").split("\0")
+    base = info["default_branch"]
+    found = []
+    if info["fork"]:
+        found.append("it is a fork: the bridge opens PRs in the repo itself, not in its parent")
+    if info["archived"]:
+        found.append("it is archived on GitHub")
+    if not (info.get("permissions") or {}).get("push"):
+        found.append("your GitHub account can't push to it")
+    if not forgejo_org(info["owner"]["login"]):
+        found.append(f"no Forgejo org is configured for {info['owner']['login']} (FORGEJO_ORGS)")
+    if not git("ls-remote", "--heads", remote, f"refs/heads/{base}", check=False):
+        found.append(f"GitHub has no {base} branch that git can read here (empty repo, or no access)")
+    if lfs_files(tracked):
+        found.append("it uses LFS, which is not synced")
+    if any(url.startswith(".") for url in submodule_urls()):
+        found.append("submodules have relative URLs, which would point at Forgejo")
+    if remote == "origin" and "github" in git("remote").split():
+        found.append("there is already another remote called github: rename or remove it")
+    if has_branch(base) and git("rev-parse", "--verify", "--quiet", f"{remote}/{base}", check=False):
+        ahead = git("rev-list", "--count", f"{remote}/{base}..{base}")
+        if ahead != "0":
+            found.append(f"{base} has {ahead} commits that are not on GitHub: push them there, or "
+                         "move them to an agent/* branch. Afterwards nobody can push them")
+    return found
+
+
+def cmd_survey(_args):
+    """Reads only; needs no Forgejo."""
+    os.chdir(git("rev-parse", "--show-toplevel"))
     host, name = remote_repo()
     print(f"origin            {host}/{name}")
     print(f"other remotes     {' '.join(r for r in git('remote').split() if r != 'origin') or 'none'}")
@@ -597,17 +681,17 @@ def cmd_survey(_api, _args):
           "(over 100 MB may not fit through a proxy in one push)")
 
     tracked = git("ls-files", "-z").split("\0")
-    lfs = [f for f in tracked if os.path.basename(f) == ".gitattributes"
-           and "filter=lfs" in read(f)]
+    lfs = lfs_files(tracked)
     print(f"LFS               {'YES, in ' + ' '.join(lfs) if lfs else 'no'}")
-    modules = re.findall(r"url\s*=\s*(\S+)", read(".gitmodules"))
+    modules = submodule_urls()
     print(f"submodules        {' '.join(modules) or 'none'}"
           + ("  RELATIVE URLs break on Forgejo" if any(m.startswith(".") for m in modules) else ""))
     signing = git("config", "commit.gpgsign", check=False) == "true"
     print(f"signed commits    {'configured here' if signing else 'not configured here'}")
     print(f"agent files       {' '.join(f for f in ('CLAUDE.md', 'AGENTS.md', '.worktreeinclude') if f in tracked) or 'none'}")
 
-    print("\nworkflows (every one of them will run on the Forgejo runner)")
+    print("\nworkflows (all of these run in Forgejo if Actions are on and there is no "
+          ".forgejo/workflows)")
     flows = [f for f in tracked if re.fullmatch(r"\.(github|forgejo|gitea)/workflows/[^/]+\.ya?ml", f)]
     for path in flows:
         text = re.sub(r"(^|\s)#.*", "", read(path))
@@ -630,7 +714,7 @@ def cmd_survey(_api, _args):
         if notes:
             print(f"    uses: {', '.join(notes)}")
     if not flows:
-        print("  none: leave Actions off, or add a checks workflow")
+        print("  none")
 
     ignored = [f for f in git("ls-files", "-oi", "--exclude-standard", "--directory").splitlines()
                if not f.endswith("/")]
@@ -638,6 +722,184 @@ def cmd_survey(_api, _args):
     print("\n".join(f"  {f}" for f in ignored[:30]) or "  none")
     if len(ignored) > 30:
         print(f"  ... and {len(ignored) - 30} more")
+
+    remote, name = github_remote()
+    if not remote:
+        print("\ncan't be converted: no remote is on github.com")
+        return
+    info = github_repo(name)
+    print(f"\ngithub            {info['full_name']}, {'private' if info['private'] else 'PUBLIC'}")
+    if any(github_requires_signatures(name, b) for b in (info["default_branch"], "agent/x")):
+        print("                  REQUIRES SIGNED COMMITS, which agents don't make")
+    if remote == "github":
+        print(f"already converted: origin is {host}/{remote_repo()[1]}")
+        return
+    found = obstacles(info, remote)
+    print("prevents converting" if found else
+          f"can be converted  to {forgejo_org(info['owner']['login'])}/{info['name']}")
+    print("\n".join(f"  - {each}" for each in found), end="\n" if found else "")
+
+
+def branch_info(api, path, branch):
+    return api.call("GET", f"{path}/branches/{urllib.parse.quote(branch, safe='')}",
+                    missing_ok=True) or {}
+
+
+def protect(owner, path, branch):
+    """Only the bridge pushes the default branch, and nobody merges in Forgejo."""
+    rule = {"enable_push": True, "enable_push_whitelist": True,
+            "push_whitelist_usernames": [BRIDGE],
+            "enable_merge_whitelist": True, "merge_whitelist_usernames": [],
+            "apply_to_admins": True}
+    rules = f"{path}/branch_protections"
+    quoted_name = urllib.parse.quote(branch, safe="")
+    if owner.call("GET", f"{rules}/{quoted_name}", missing_ok=True) is None:
+        owner.call("POST", rules, {"rule_name": branch, **rule})
+    else:
+        owner.call("PATCH", f"{rules}/{quoted_name}", rule)
+
+
+def manageable(owner, path):
+    """The repo as the provisioner sees it, or None if it doesn't exist for it."""
+    found = owner.call("GET", path, missing_ok=True)
+    return found if found and found["permissions"]["admin"] else None
+
+
+def set_up_repo(api, org, info):
+    """Create the repo in Forgejo, or finish what an earlier run started."""
+    path, base = f"/repos/{org}/{info['name']}", info["default_branch"]
+    existing = api.call("GET", path, missing_ok=True)
+    if existing and not existing["empty"] and not existing["archived"]:
+        if existing["default_branch"] != base:
+            die(f"{org}/{info['name']} exists with default branch {existing['default_branch']}, "
+                f"but GitHub's is {base}")
+        if branch_info(api, path, base).get("protected"):
+            print(f"exists    {org}/{info['name']}")
+            return path
+    owner = Forgejo("provisioner")
+    owner.check_writer()
+    if not existing:
+        # Empty on purpose: the bridge's first sync fills it from GitHub.
+        owner.call("POST", f"/orgs/{org}/repos", {
+            "name": info["name"], "private": True, "auto_init": False, "default_branch": base})
+        print(f"created   {org}/{info['name']} (private)")
+    elif not manageable(owner, path):
+        die(f"{org}/{info['name']} exists, but the provisioner can't manage it. An org owner can "
+            "make it an admin of the repo: agents/setup.py org ORG")
+    elif existing["archived"]:
+        owner.call("PATCH", path, {"archived": False})
+        print(f"unarchived {org}/{info['name']}")
+    # Off, or the first sync would run every workflow GitHub has, deploys included.
+    owner.call("PATCH", path, {"has_actions": False})
+    protect(owner, path, base)
+    print(f"protected {base}; Actions are off")
+    return path
+
+
+def wait_for_sync(api, path, base, remote, minutes):
+    deadline = time.time() + minutes * 60
+    waiting = False
+    while True:
+        want = git("ls-remote", remote, f"refs/heads/{base}")[:40]
+        have = branch_info(api, path, base).get("commit", {}).get("id")
+        if have == want:
+            print(f"synced    {base} at {want}")
+            return
+        if time.time() >= deadline:
+            die(f"Not synced: Forgejo has {have or 'nothing'}, GitHub has {want}. This checkout is "
+                "unchanged. The bridge's log and its ntfy alert say why; usually its GitHub token "
+                "can't see the repo. Then run fj convert again.", 1)
+        if not waiting:
+            print(f"waiting   for the bridge to sync {base} (up to {minutes:g} minutes)")
+            waiting = True
+        time.sleep(min(15, max(1, deadline - time.time())))
+
+
+def set_upstream(remote, base):
+    git("remote", "set-head", remote, base, check=False)
+    if has_branch(base):
+        git("branch", f"--set-upstream-to={remote}/{base}", base)
+
+
+def cmd_convert(args):
+    os.chdir(git("rev-parse", "--show-toplevel"))
+    remote, name = github_remote()
+    if not remote:
+        die("No remote here is on github.com, so there is nothing to convert")
+    git("fetch", "--quiet", remote)
+    info = github_repo(name)
+    found = obstacles(info, remote)
+    if found:
+        die("Not converted:\n" + "\n".join(f"  - {each}" for each in found), 1)
+    org, base = forgejo_org(info["owner"]["login"]), info["default_branch"]
+    api = Forgejo()
+    if remote == "github" and (remote_repo()[1] or "").lower() != f"{org}/{info['name']}".lower():
+        die(f"The github remote is {name}, but origin is not {org}/{info['name']}")
+    path = set_up_repo(api, org, info)
+    wait_for_sync(api, path, base, remote, args.wait)
+    if remote == "origin":
+        url = api.call("GET", path)["ssh_url"]
+        # Tried before anything changes, so a problem with SSH leaves the checkout as it was.
+        done = subprocess.run(["git", "ls-remote", "--heads", url], capture_output=True, text=True)
+        if done.returncode:
+            die(f"git can't read {url}: {done.stderr.strip()[-300:]}\nThis checkout is unchanged.", 1)
+        git("remote", "rename", "origin", "github")
+        git("remote", "set-url", "--push", "github", "no_push")
+        git("remote", "add", "origin", url)
+        git("fetch", "--quiet", "origin")
+        set_upstream("origin", base)
+        subprocess.run(["gh", "repo", "set-default", info["full_name"]], capture_output=True)
+        print(f"remotes   origin is {url}; github is read-only")
+    print("done      " + ("Actions are on" if api.call("GET", path)["has_actions"] else
+                          "Actions are off, so PRs can be promoted without checks"))
+
+
+def cmd_unconvert(args):
+    os.chdir(git("rev-parse", "--show-toplevel"))
+    remote, name = github_remote()
+    if remote != "github":
+        die("This checkout is not converted: it has no github remote next to origin")
+    api = Forgejo()
+    repo = Repo(api)
+    info = github_repo(name)
+    if repo.name.lower() != f"{forgejo_org(info['owner']['login'])}/{info['name']}".lower():
+        die(f"origin is {repo.name}, which is not the Forgejo copy of {name}")
+    if not repo.info["archived"]:
+        pulls = [p for p in api.pages(f"{repo.path}/pulls?state=open")]
+        if pulls:
+            die("Open PRs in Forgejo: publish or close them first\n"
+                + "\n".join(f"  #{p['number']} {p['title']}" for p in pulls), 1)
+        owner = Forgejo("provisioner")
+        owner.check_writer()
+        if not manageable(owner, repo.path):
+            die(f"The provisioner can't manage {repo.name}; an org owner has to archive it")
+        left = [b["name"] for b in api.pages(f"{repo.path}/branches") if b["name"] != repo.base]
+        owner.call("PATCH", repo.path, {"archived": True})
+        print(f"archived  {repo.name}; the bridge no longer syncs it")
+        if left:
+            print(f"          branches that exist only there: {', '.join(left)}")
+    git("remote", "remove", "origin")
+    git("remote", "rename", "github", "origin")
+    git("config", "--unset-all", "remote.origin.pushurl", check=False)
+    git("fetch", "--quiet", "origin")
+    set_upstream("origin", info["default_branch"])
+    print(f"remotes   origin is {git('remote', 'get-url', 'origin')}")
+
+
+def cmd_actions(args):
+    repo = Repo(Forgejo(), args.repo)
+    owner = Forgejo("provisioner")
+    owner.check_writer()
+    if not manageable(owner, repo.path):
+        die(f"The provisioner can't manage {repo.name}")
+    if args.state == "on":
+        folder = owner.call("GET", f"{repo.path}/contents/.forgejo/workflows", missing_ok=True)
+        if not folder and not args.github_workflows:
+            die(f"{repo.base} has no .forgejo/workflows, so everything in .github/workflows would "
+                "run, on every sync too. Add one with only the checks, or pass --github-workflows "
+                "if all of them are checks.", 1)
+    owner.call("PATCH", repo.path, {"has_actions": args.state == "on"})
+    print(f"{repo.name}: Actions are {args.state}")
 
 
 def read(path):
@@ -651,6 +913,7 @@ def read(path):
 # --- command line ----------------------------------------------------------
 
 def main():
+    sys.stdout.reconfigure(line_buffering=True)  # in step with stderr when piped
     if len(sys.argv) == 1 or sys.argv[1] in ("-h", "--help", "help"):
         print(__doc__)
         return
@@ -680,6 +943,10 @@ def main():
     command("checks", cmd_checks, arg("ref"), arg("--wait", type=float, default=0))
     command("log", cmd_log, arg("ref"), arg("--lines", type=int, default=80))
     command("survey", cmd_survey)
+    command("convert", cmd_convert, arg("--wait", type=float, default=12))
+    command("unconvert", cmd_unconvert)
+    command("actions", cmd_actions, arg("state", choices=["on", "off"]),
+            arg("--github-workflows", action="store_true"))
     command("new", cmd_new, title, body, label, depends)
     command("edit", cmd_edit, number, arg("--title"), arg("--body-file"), label, depends)
     command("start", cmd_start, number)
@@ -687,7 +954,12 @@ def main():
     command("comment", cmd_comment, number, body)
     command("open-pr", cmd_open_pr, title, body, arg("--issue", type=int), arg("--branch"))
     args = parser.parse_args()
-    args.action(None if args.command == "survey" else Forgejo(), args)
+    if args.command in ("survey", "convert", "unconvert", "actions"):
+        if args.repo and args.command != "actions":
+            die(f"{args.command} works on the checkout in the current directory, not with -R")
+        args.action(args)
+    else:
+        args.action(Forgejo(), args)
 
 
 if __name__ == "__main__":

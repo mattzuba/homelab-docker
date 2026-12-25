@@ -1,6 +1,6 @@
 ---
 name: forgejo
-description: Plan, run and publish work through Forgejo issues and PRs, in any repo whose origin is the Forgejo server - create issues for approval, run approved issues with subagents, open PRs, read checks, failed job logs and reviews. Also converts a GitHub repo to this workflow. Use when the user wants work turned into issues, asks to run or work on issues, or asks about a PR or its checks in such a repo, or wants a repo set up for Forgejo.
+description: Plan, run and publish work through Forgejo issues and PRs, in any repo whose origin is the Forgejo server - create issues for approval, run approved issues with subagents, open PRs, read checks, failed job logs and reviews. Also converts a GitHub repo to this workflow (makes it a Forgejo proxy). Use when the user wants work turned into issues, asks to run or work on issues, or asks about a PR or its checks in such a repo, or wants a repo converted to, proxied through or set up for Forgejo.
 allowed-tools: Bash("${CLAUDE_SKILL_DIR}/scripts/fj" status *), Bash("${CLAUDE_SKILL_DIR}/scripts/fj" issues *), Bash("${CLAUDE_SKILL_DIR}/scripts/fj" ready *), Bash("${CLAUDE_SKILL_DIR}/scripts/fj" issue *), Bash("${CLAUDE_SKILL_DIR}/scripts/fj" pr *), Bash("${CLAUDE_SKILL_DIR}/scripts/fj" checks *), Bash("${CLAUDE_SKILL_DIR}/scripts/fj" log *), Bash("${CLAUDE_SKILL_DIR}/scripts/fj" survey *)
 ---
 
@@ -12,8 +12,8 @@ GitHub stays the source of truth: Forgejo's default branch is a copy that only t
 
 `"${CLAUDE_SKILL_DIR}/scripts/fj"` (called `fj` below) works on the repo in the current directory,
 found from its `origin`. `fj --help` lists every command. Start with `fj status` in a repo you
-haven't used it in. If `origin` is GitHub, the repo isn't converted: read
-`${CLAUDE_SKILL_DIR}/converting.md`, which is also the guide for setting one up.
+haven't used it in. If `origin` is GitHub, the repo isn't converted. To convert one, or undo it, read
+`${CLAUDE_SKILL_DIR}/converting.md`; it works from any repo and needs only the owner's OK.
 
 ## Who decides what
 
@@ -150,14 +150,17 @@ Issues that were waiting for it now show `go` in `fj ready`.
 The script reads its settings from the homelab repo it lives in, so every other repo uses this one
 copy through a link.
 
-1. `FORGEJO_URL`, `FORGEJO_APPROVERS` and `FORGEJO_LOG_CMD` in `homelab.local.env` (see
-   `homelab.env.example`). `fj log` needs the last one because Forgejo has no API for job logs, and
-   the `zstd` command.
-2. A token of the bot user, never your own: approval means nothing if Claude can act as you. This
-   creates it on the Forgejo host and stores it without showing it:
+1. The `FORGEJO_*` settings in `homelab.local.env` (see `homelab.env.example`). `fj log` also needs the
+   `zstd` command, and `fj convert` needs `gh`, signed in.
+2. Tokens of two bot users, never your own: approval means nothing if Claude can act as you.
+   `claude-bot` does the daily work. `provisioner` is only for `fj convert`, `unconvert` and `actions`:
+   it can create repos and manage those, but not label issues or change the org. This creates a token
+   on the Forgejo host and stores it without showing it:
    ```sh
    ssh FORGEJO_HOST 'cd /opt/homelab/forgejo && sudo docker compose exec -T forgejo forgejo admin user generate-access-token --username claude-bot --token-name claude-code --scopes write:repository,write:issue,read:organization,read:user --raw' | tr -d '\n' | secret-tool store --label="homelab forgejo-agent-token" service homelab key forgejo-agent-token
    ```
+   For the other one use `--username provisioner`, the scopes
+   `write:organization,write:repository,read:user`, and `forgejo-provisioner-token` in both places.
 3. If your own admin token is in the keyring for `agents/setup.py`, clear it between uses:
    `.claude/lib/hl-secret clear forgejo-token`.
 4. Make the skill available in every repo, from the homelab checkout:
@@ -169,4 +172,8 @@ copy through a link.
    Repos whose `origin` is my Forgejo server use the `forgejo` skill for issues, branches, PRs and
    checks. Load it before creating a branch or PR there. Never push to GitHub from those repos.
    ```
-6. `fj status` in a converted repo should show the bot user and `labels ok`.
+6. The bridge's GitHub token must reach every repo you may convert ("All repositories"); otherwise add
+   each repo to it first.
+7. If you use auto mode, tell it in `autoMode.environment` in `~/.claude/settings.json` that your Forgejo
+   server is trusted source control for all your repos. Otherwise it may block pushes there.
+8. `fj status` in a converted repo should show the bot user and `labels ok`.

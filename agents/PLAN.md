@@ -26,8 +26,8 @@ Principles:
 |---|---|---|---|
 | Forgejo | `forgejo/` VM | code, issues, PRs, Actions | the workspace and CI front end |
 | Bridge | `agents` VM (this directory) | GitHub tokens, ntfy token | syncs default branches from GitHub, publishes PRs, closes things out when they merge |
-| `forgejo` skill | this repo, linked into `~/.claude/skills` | nothing | issues, approval check, PRs, checks and logs from any repo; how to run issues; how to convert a repo |
-| Claude Code | workstation | `claude-bot` token (keyring) | plans, and runs issues in subagents |
+| `forgejo` skill | this repo, linked into `~/.claude/skills` | nothing | issues, approval check, PRs, checks and logs from any repo; how to run issues; converting a repo (`fj convert`) |
+| Claude Code | workstation | `claude-bot` and `provisioner` tokens (keyring) | plans, and runs issues in subagents |
 | Runner | a machine that runs KVM natively | runner registration | one throwaway KVM VM per CI job, from GitHub's runner images |
 
 ## The work loop
@@ -59,18 +59,18 @@ fits sessions I'm present in, not a sandbox. Unattended agents would need separa
 - The bridge fast-forwards each default branch every 5 minutes. Branch protection lets only the
   bridge push it. A fast-forward failure is an alert, never a force push.
 - Only the default branch is synced: no tags, other branches, LFS objects or issues.
-- Converting a repo is described in the skill's
+- Converting a repo takes one command, `fj convert`, in any checkout, and my OK. See the skill's
   [converting.md](../.claude/skills/forgejo/converting.md).
 
 ## Forgejo Actions (local CI)
 
-- Actions are on for repos that have checks, once there is a runner. Without a `.forgejo/workflows`
-  folder Forgejo runs `.github/workflows`, so most repos need no Forgejo-specific files.
+- Repos start with Actions off. One that should have checks gets a `.forgejo/workflows` folder with
+  only those, and then `fj actions on`. Without that folder Forgejo runs all of `.github/workflows`.
 - `FORGEJO__actions__DEFAULT_ACTIONS_URL=https://github.com`, so `uses: actions/checkout@v4` and
   friends come from GitHub. (Forgejo's default is `data.forgejo.org`.)
 - The runner registers with the labels workflows use (`ubuntu-latest`, `ubuntu-24.04`, ...).
 - **The bridge's sync is a push**, so `on: push` workflows for the default branch (deploys, releases)
-  fire too. Turn those off per repo in Forgejo's web UI.
+  fire too, unless `.forgejo/workflows` leaves them out. Forgejo has no API to turn one off.
 - **Never copy GitHub secrets into Forgejo.**
 - Build and test should match GitHub. Steps that call the GitHub API reach Forgejo's partly
   compatible one, or fail.
@@ -107,24 +107,25 @@ Nothing secret goes in git.
 | GitHub fine-grained token, one per account | Me, in GitHub settings | `agents/.env`; a copy in Vaultwarden | bridge, which alerts 14 days before it expires |
 | Forgejo token, `bridge` user | admin CLI on the Forgejo VM | `agents/.env` | bridge |
 | Forgejo token, `claude-bot` user | admin CLI on the Forgejo VM | workstation keyring (`forgejo-agent-token`) | `forgejo` skill |
+| Forgejo token, `provisioner` user | admin CLI on the Forgejo VM | workstation keyring (`forgejo-provisioner-token`) | `fj convert`, `unconvert`, `actions` |
 | Forgejo admin token | Me, in Forgejo | workstation keyring (`forgejo-token`), only while running `setup.py` | `setup.py` |
 | ntfy token, write-only to one topic | ntfy CLI | `agents/.env` | bridge |
 | Runner registration | Me | runner host | forgejo-runner |
 | Registry tokens, only if a repo's checks need private packages | Me | Forgejo Actions secrets | CI jobs. Read-only tokens only |
 
-**Two Forgejo bot users.** Only `bridge` may push to default branches. `claude-bot` can push other
-branches, open PRs and comment. Neither is an admin, and the skill's script refuses to write with a
+**Three Forgejo bot users.** Only `bridge` may push to default branches. `claude-bot` can push other
+branches, open PRs and comment. `provisioner` can create repos and is admin of those, so that
+`claude-bot` doesn't have to be. None is a site admin or org owner, and the skill's script refuses to write with a
 token of an admin or of an approver, so my labels stay mine.
 
 ## Phases
 
 1. **Repos and sync.** Done: orgs and labels, the bridge, promotion by label, clean-up after merges.
-2. **Working from Claude Code.** The `forgejo` skill is written. Left: its setup on the workstation,
-   pruning the old labels, and a first issue through the whole loop.
+2. **Working from Claude Code.** Done: the `forgejo` skill, and a first issue through the whole loop.
 3. **CI runner.** I build it. Then block its LAN access, apply `DEFAULT_ACTIONS_URL` on the
    Forgejo host (a short restart), add a checks workflow to this repo (`docker compose config` for
    every service, Python and shell syntax), and turn its Actions on.
-4. **More repos**, one at a time, with converting.md. Repos without workflows can go before phase 3.
+4. **More repos**, one at a time, with `fj convert`. They don't have to wait for phase 3.
 5. **Maybe later.** ntfy alerts when a PR's checks finish; GitHub review comments copied back to the
    Forgejo PR; importing a GitHub issue; more GitHub accounts than the bridge's two.
 
@@ -147,6 +148,9 @@ token of an admin or of an approver, so my labels stay mine.
   after approval, waiting dependencies, PRs, red and green checks, failed job logs, reviews.
 - 2026-12-24: A job's log is `actions_log/ORG/REPO/<task id mod 256, hex>/<task id>.log.zst`, and the
   web page for it doesn't accept an API token.
+- 2026-12-24: A user whose team may only create repos becomes admin of those it creates. It can't see
+  other repos, or change the org, its teams or labels. Creating one needs the token scope
+  `write:organization`.
 
 ## Decisions
 
@@ -162,3 +166,5 @@ token of an admin or of an approver, so my labels stay mine.
 | 2026-12-23 | **No unattended agents.** Work runs in Claude Code sessions with me present. This drops the dispatcher, the `harness` repo, headless Claude in runner VMs and its subscription token, and the `agent/*` labels that tracked them. That design is in this file's git history. |
 | 2026-12-23 | Keep `mode/*`, `model/*` and `effort/*`: they set up the subagent that works on the issue. Without them the session's own model and effort apply. `budget/*` goes, since subagents have no such limit. |
 | 2026-12-24 | The skill lives in this repo and is linked into `~/.claude/skills`, so one copy serves every repo. |
+| 2026-12-24 | Converting a repo must need nothing from me but an OK: `fj convert` replaces `setup.py repo` and the manual steps, with a `provisioner` user instead of my admin token. |
+| 2026-12-24 | Checks go in `.forgejo/workflows`, instead of turning GitHub's other workflows off by hand in Forgejo. |
