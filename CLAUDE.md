@@ -34,15 +34,15 @@ the file.
   inspecting (watch for `KEY: value` lines as well as `KEY=value`). Permission to reuse a token
   for one thing does not carry over to the next. Never ask Matt to paste a credential into
   chat: he stores it with `.claude/lib/hl-secret set <key>` in a terminal.
-- **Git**: changes go through Forgejo with the `forgejo` skill: an issue Matt approved
+- **Git**: your changes go through Forgejo with the `forgejo` skill: an issue Matt approved
   (`agent/ready`), branch `agent/<name>` from an up-to-date `master`, a Forgejo PR to `origin`, and
   Matt's `promote/*` label, which makes the bridge open the GitHub PR (`agents/README.md`). An
   approved issue covers committing, pushing its branch and opening its PR; without one, commit and
   push only when asked. Matt merges on GitHub and the bridge brings `master` back to Forgejo
   within minutes. GitHub is the source of truth: never push to Forgejo's `master`, and push
-  straight to GitHub's `master` only when Matt asks for that. Message style `[service] short
-  lowercase summary` (e.g. `[rivianmate] add RivianMate`). Commits become public, author email
-  included, so don't use an address on the homelab's domain.
+  straight to GitHub's `master` only when Matt asks for that (Matt may push there directly at any
+  time). Message style `[service] short lowercase summary` (e.g. `[rivianmate] add RivianMate`).
+  Commits become public, author email included, so don't use an address on the homelab's domain.
 - Before building a new service, read the most recent comparable directory (`forgejo/`,
   `rivianmate/`) and mirror it.
 

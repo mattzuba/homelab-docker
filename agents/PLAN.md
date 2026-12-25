@@ -15,7 +15,7 @@ finished work goes to GitHub as an ordinary pull request.
 Principles:
 
 - **GitHub stays the source of truth.** Forgejo's default branch is always a copy of GitHub's.
-- **Nothing is worked on without `agent/ready`, and nothing reaches GitHub without `promote/*`.**
+- **Claude works on nothing without `agent/ready`, and none of it reaches GitHub without `promote/*`.**
   Both are mine to add. Neither starts anything unattended except the bridge's publishing.
 - **Claude only talks to Forgejo**, as its own user. The bridge holds the GitHub tokens.
 - **Nothing connects in** to the agents VM or the runner; both only poll.
@@ -45,6 +45,11 @@ Principles:
 6. I review in Forgejo and add `promote/ready` (or `promote/draft`). The bridge opens the GitHub PR.
 7. I merge on GitHub. The bridge syncs the default branch back, closes the Forgejo PR and issue, and
    deletes the branches.
+
+**My own work** can skip any of this: I push straight to GitHub, or push a branch of any name to
+Forgejo and open a PR there for its checks. For a review of that PR I request `claude-bot` as a reviewer
+and tell a session "review my PRs". A fresh subagent reads it, the session checks the findings, and they
+are posted as comments on the lines. It's advice, and never approves or blocks anything.
 
 **What enforces this.** The bridge enforces the `promote/*` rule from its own machine. The
 `agent/ready` rule is checked by the skill's script in the session, so it's a working agreement that
@@ -92,9 +97,10 @@ and no agent label, Claude layer or filtering proxy.
 
 ## Promotion to GitHub
 
-- Every repo goes through a GitHub PR. Nothing is merged in Forgejo.
-- The bridge publishes only when an account in `PROMOTE_USERS` added the label after the last push,
-  the checks on that commit are green, and the branch is an `agent/*` branch.
+- Claude's work always goes through a GitHub PR. Nothing is merged in Forgejo.
+- The bridge publishes only when an account in `PROMOTE_USERS` added the label after the last push and
+  the checks on that commit are green. The branch can have any name, but the bridge doesn't touch a
+  GitHub branch that it didn't create and that has no open PR.
 - PRs are opened with fine-grained tokens, so they show as me. A line in the PR says an agent wrote
   the change.
 
@@ -126,7 +132,8 @@ token of an admin or of an approver, so my labels stay mine.
    Forgejo host (a short restart), add a checks workflow to this repo (`docker compose config` for
    every service, Python and shell syntax), and turn its Actions on.
 4. **More repos**, one at a time, with `fj convert`. They don't have to wait for phase 3.
-5. **Maybe later.** ntfy alerts when a PR's checks finish; GitHub review comments copied back to the
+5. **Maybe later.** Starting requested reviews without me: a timer on the workstation that starts
+   Claude only when one is waiting. ntfy alerts when a PR's checks finish; GitHub review comments copied back to the
    Forgejo PR; importing a GitHub issue; more GitHub accounts than the bridge's two.
 
 ## To verify
@@ -151,6 +158,8 @@ token of an admin or of an approver, so my labels stay mine.
 - 2026-12-24: A user whose team may only create repos becomes admin of those it creates. It can't see
   other repos, or change the org, its teams or labels. Creating one needs the token scope
   `write:organization`.
+- 2026-12-25: A review that only comments leaves its request open, so `fj review` clears it. A PR's
+  author can't be requested as its reviewer.
 
 ## Decisions
 
@@ -168,3 +177,6 @@ token of an admin or of an approver, so my labels stay mine.
 | 2026-12-24 | The skill lives in this repo and is linked into `~/.claude/skills`, so one copy serves every repo. |
 | 2026-12-24 | Converting a repo must need nothing from me but an OK: `fj convert` replaces `setup.py repo` and the manual steps, with a `provisioner` user instead of my admin token. |
 | 2026-12-24 | Checks go in `.forgejo/workflows`, instead of turning GitHub's other workflows off by hand in Forgejo. |
+| 2026-12-25 | The workflow is for agents, not for me: I can push straight to GitHub from a converted checkout, and a branch of any name can be promoted. A git hook keeps Claude's shells from pushing to GitHub by mistake. |
+| 2026-12-25 | Claude reviews a PR when I request it as a reviewer and say so in a session. Starting reviews automatically can come later. |
+| 2026-12-25 | Commit emails on the homelab's domain are refused only in repos that are public on GitHub. |

@@ -41,12 +41,12 @@ so the next one starts from code that contains it.
 | `mode/implement` | Write the change on an `agent/*` branch and open a PR. Default on issues. |
 | `mode/plan` | Post an implementation plan as a comment; no code. To go ahead, switch to `mode/implement` and add `agent/ready`. |
 | `mode/investigate` | Answer a question or diagnose a problem in a comment; no code. |
-| `mode/review` | On a PR: review it and comment. Never pushes. Default on PRs. |
+| `mode/review` | On a PR: review it and comment. Never pushes. Default on PRs. Requesting `claude-bot` as a reviewer does the same and needs no label. |
 
 ## `model/*` and `effort/*`: who works on it
 
 An issue with one of these runs in a subagent with that model and effort. Without them, it uses the
-model and effort of the session you're in.
+model and effort of the session you're in. On a PR they apply to its review.
 
 | Label | Meaning |
 |---|---|
@@ -96,7 +96,8 @@ model and effort of the session you're in.
 - **Plan first:** `mode/plan` + `model/opus` + `agent/ready` → plan as a comment, back to
   `agent/proposed` → you switch to `mode/implement` and add `agent/ready`.
 - **In order:** #2 depends on #1 and both are approved. #1 runs; #2 waits until #1's PR has merged.
-- **Second opinion:** `mode/review` + `agent/ready` on a PR → review comments, no pushes.
+- **Your own branch:** push it to Forgejo under any name and open a PR → request `claude-bot` as a
+  reviewer → "review my PRs" in a session → comments on the lines, no pushes → `promote/ready`.
 
 ## Colors
 
