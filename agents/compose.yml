@@ -3,7 +3,7 @@ include:
 
 services:
   # One Python process (standard library plus git) that keeps the Forgejo copies
-  # of GitHub repos current and publishes agent branches as GitHub PRs. It only
+  # of GitHub repos current and publishes approved Forgejo PRs there. It only
   # makes outbound HTTPS requests; nothing is published. This is the only
   # container that gets the GitHub tokens. The script is mounted from this
   # directory, so `git pull` followed by `docker compose restart bridge` picks

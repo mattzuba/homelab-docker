@@ -41,12 +41,12 @@ so the next one starts from code that contains it.
 | `mode/implement` | Write the change on an `agent/*` branch and open a PR. Default on issues. |
 | `mode/plan` | Post an implementation plan as a comment; no code. To go ahead, switch to `mode/implement` and add `agent/ready`. |
 | `mode/investigate` | Answer a question or diagnose a problem in a comment; no code. |
-| `mode/review` | On a PR: review it and comment. Never pushes. Default on PRs. |
+| `mode/review` | On a PR: review it and comment. Never pushes. Default on PRs. Requesting `claude-bot` as a reviewer does the same and needs no label. |
 
 ## `model/*` and `effort/*`: who works on it
 
 An issue with one of these runs in a subagent with that model and effort. Without them, it uses the
-model and effort of the session you're in.
+model and effort of the session you're in. On a PR they apply to its review.
 
 | Label | Meaning |
 |---|---|
@@ -79,7 +79,7 @@ model and effort of the session you're in.
 | `promote/draft` | You | Same, as a draft GitHub PR. |
 | `promote/blocked` | Bridge | Couldn't promote: checks failed or never ran, commits were pushed after you added the label, conflict with GitHub's copy of the branch, or the label wasn't added by you. A comment says which. Fix it and add `promote/ready` again. |
 | `promote/open` | Bridge | The GitHub PR is open; its link is in a comment. To send later pushes to it, add `promote/ready` again. |
-| `promote/merged` | Bridge | Merged on GitHub. The bridge closes this PR and its issue, and deletes the branch on both sides. |
+| `promote/merged` | Bridge | Merged on GitHub. The bridge closes this PR and its issue, and deletes the branch on both sides, except a GitHub branch it didn't create or one that is protected in Forgejo. |
 | `promote/closed` | Bridge | Closed on GitHub without merging. This PR stays open for you to decide. |
 
 ## `source/*`: where an issue came from
@@ -96,7 +96,8 @@ model and effort of the session you're in.
 - **Plan first:** `mode/plan` + `model/opus` + `agent/ready` → plan as a comment, back to
   `agent/proposed` → you switch to `mode/implement` and add `agent/ready`.
 - **In order:** #2 depends on #1 and both are approved. #1 runs; #2 waits until #1's PR has merged.
-- **Second opinion:** `mode/review` + `agent/ready` on a PR → review comments, no pushes.
+- **Your own branch:** push it to Forgejo under any name and open a PR → request `claude-bot` as a
+  reviewer → "review my PRs" in a session → comments on the lines, no pushes → `promote/ready`.
 
 ## Colors
 

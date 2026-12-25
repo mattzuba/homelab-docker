@@ -18,8 +18,8 @@ One repo at a time. If a setting or token is missing, that's the one-time Setup 
 
 `fj convert` refuses what the survey lists under "prevents converting": forks (the bridge opens PRs in
 the repo itself, not in its parent), archived or empty repos, a GitHub owner without a Forgejo org,
-LFS, relative submodule URLs, a remote that is already called `github`, and commits on the default
-branch that aren't on GitHub. Don't work around these; say what would fix them.
+LFS, relative submodule URLs, and a remote that is already called `github`. Don't work around these; say
+what would fix them.
 
 An owner without an org is the owner's decision: each org maps to one GitHub account
 (`FORGEJO_ORGS`), and the bridge knows two (`PERSONAL_*` and `COMPANY_*` in its `.env`).
@@ -28,8 +28,8 @@ An owner without an org is the owner's decision: each org maps to one GitHub acc
 
 | Found | What to do |
 |---|---|
-| Uncommitted files, stashes, unpushed branches | They survive the conversion. Branches must be named `agent/*` to be published later |
-| Commits only on the local default branch | Push them to GitHub first, or move them to an `agent/*` branch. Both change the owner's work, so ask |
+| Uncommitted files, stashes, unpushed branches | They survive the conversion |
+| Commits only on the local default branch | They stay local. The owner can push them to GitHub before or after, with `git push` |
 | Long-lived branches besides the default one (releases, `develop`) | Only the default branch is synced and PRs only target it. Fine if work never targets the others |
 | Submodules with relative URLs | They would resolve on Forgejo. Make them absolute |
 | Packed size over 100 MB | The first sync may fail with HTTP 413 behind a proxy. The notes in the homelab repo's `agents/README.md` say what to do |
@@ -42,14 +42,30 @@ An owner without an org is the owner's decision: each org maps to one GitHub acc
 1. Creates the private repo ORG/NAME in Forgejo, turns its Actions off and protects the default branch, so
    that only the bridge can push it and nobody can merge there.
 2. Waits until the bridge has filled it from GitHub.
-3. Only then changes this checkout: the GitHub remote is renamed to `github` and made read-only, and
-   `origin` becomes Forgejo. Local branches, stashes and worktrees stay as they are.
+3. Only then changes this checkout: the GitHub remote is renamed to `github`, and `origin` becomes
+   Forgejo. Local branches, stashes and worktrees stay as they are.
+4. Sets up pushing, in the checkout's git config: `git push` on the default branch goes to GitHub,
+   and a hook refuses GitHub pushes from Claude's shells. The hook leaves other hooks alone, and needs a
+   git that can have hooks in its config; `fj convert` warns if this one can't.
 
 It stops with the checkout unchanged if something fails, and can be run again to go on. If the sync
 doesn't arrive, the usual cause is that the bridge's GitHub token can't see the repo.
 
-Run it in every other checkout of the repo too, on each machine; there it only does the last step.
+Run it in every other checkout of the repo too, on each machine; there it only does the last steps.
+`fj survey` says when a checkout that was converted earlier needs it again.
 Servers and CI that clone from GitHub keep doing so.
+
+## The owner's own work
+
+Nothing here is only for agents. Tell the owner after converting:
+
+| To | Do |
+|---|---|
+| just push | commit on the default branch, `git push`. It goes to GitHub, and Forgejo has it within five minutes. Until then, and a `git fetch`, `git status` says "ahead" |
+| open a GitHub PR | `git push github my-branch`, and open it there |
+| get checks or a review first | `git push -u origin my-branch`, open a Forgejo PR, request `claude-bot` as reviewer, and add `promote/ready` when it's good |
+
+If GitHub refuses a push because it has newer commits than Forgejo: `git pull github <default branch>`.
 
 ## The first PR
 

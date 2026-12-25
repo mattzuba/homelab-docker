@@ -1,6 +1,6 @@
 ## Intro
 
-This is a Docker Compose setup for the bridge between [Forgejo](https://forgejo.org/) and GitHub: it keeps Forgejo copies of GitHub repos current, and publishes finished agent branches as GitHub pull requests. Also includes Watchtower. It is one part of a workflow in which Claude Code works on approved Forgejo issues: the design is in [PLAN.md](PLAN.md), the labels in [LABELS.md](LABELS.md), and the workflow in the [forgejo skill](../.claude/skills/forgejo/SKILL.md).
+This is a Docker Compose setup for the bridge between [Forgejo](https://forgejo.org/) and GitHub: it keeps Forgejo copies of GitHub repos current, and publishes Forgejo pull requests on GitHub once they are approved. Also includes Watchtower. It is one part of a workflow in which Claude Code works on approved Forgejo issues: the design is in [PLAN.md](PLAN.md), the labels in [LABELS.md](LABELS.md), and the workflow in the [forgejo skill](../.claude/skills/forgejo/SKILL.md).
 
 The stack is one `python:3` container running `bridge.py` (standard library plus git). There is no web UI and nothing is published on the host; it only makes outbound HTTPS requests.
 
@@ -9,8 +9,9 @@ The stack is one `python:3` container running `bridge.py` (standard library plus
 * There is one Forgejo org per GitHub account. Every repo in the org is matched to the GitHub repo of the same name, so adding a repo to the org is all it takes to start syncing it.
 * Every 5 minutes the bridge fast-forwards each repo's default branch from GitHub. It never forces a push: if the two sides have diverged it pushes nothing and sends an alert.
 * Adding the label `promote/ready` or `promote/draft` to a Forgejo PR opens a GitHub PR for it on the next pass. It only counts when a user in `PROMOTE_USERS` added it, and not if commits were pushed after it.
-* It refuses unless the PR's branch is named `agent/...`, its Forgejo checks are green, and GitHub's copy of the branch has nothing it would overwrite. When it refuses, the PR gets `promote/blocked` and a comment with the reason. While checks are still running it waits.
-* When the GitHub PR merges, the bridge closes the Forgejo PR and the issues its text says it closes, and deletes the branch on both sides. It deletes nothing if the branch has other commits than the ones that merged.
+* The branch can have any name; `agent/...` is what Claude uses for its own.
+* It refuses unless the PR's Forgejo checks are green and GitHub's copy of the branch has nothing it would overwrite. It also refuses if GitHub already has a branch of that name that the bridge didn't create, unless there is an open PR from it. When it refuses, the PR gets `promote/blocked` and a comment with the reason. While checks are still running it waits.
+* When the GitHub PR merges, the bridge closes the Forgejo PR and the issues its text says it closes, and deletes the branch on both sides. It keeps a branch that has other commits than the ones that merged, one on GitHub that it didn't create, and one that is protected in Forgejo.
 * Forgejo and GitHub number issues separately, so `promote` removes "Closes #12" and similar from the PR text, and refuses commits whose message says it.
 
 ## Prereqs
@@ -79,7 +80,8 @@ The `forgejo` skill needs tokens of `claude-bot` and `provisioner`, and a link i
 * Only the default branch is synced: not tags, other branches or LFS objects.
 * When Forgejo is behind Cloudflare, a push over 100 MB fails with HTTP 413. That can only affect the first sync of a large repo; push that one by hand over SSH, as a user the branch protection allows.
 * If a sync is refused because GitHub's branch was rewritten, decide which side is right. To accept GitHub's, delete and recreate the Forgejo repo, or lift the branch protection and force-push by hand.
-* Commits with an author or committer email on Forgejo's own domain are refused, because they would become public. The bot users' Forgejo addresses are on it, so agents commit with another address.
+* If the repo is public on GitHub, commits with an author or committer email on Forgejo's own domain are refused. The bot users' Forgejo addresses are on it, so agents commit with another address. In a private repo they are allowed; remember that if you make it public later.
+* You can always push to GitHub yourself, the default branch included. The bridge brings that to Forgejo on its next pass.
 * The line "written by an AI agent" is added to the GitHub PR when a commit's author is `claude-bot` or a commit has a `Co-Authored-By: Claude` line.
 * After a `git pull` that changes `bridge.py`, run `docker compose restart bridge`.
-* The `bridge-state` volume holds only clones and which alerts were sent. It can be deleted and is rebuilt on the next sync.
+* The `bridge-state` volume holds only clones, which alerts were sent, and which GitHub branches the bridge created. It can be deleted and is rebuilt on the next sync. Only do that while no Forgejo PR is `promote/open`: the bridge would no longer know that their GitHub branches are its own, and leaves those for you to delete. The same goes for updating from a version that didn't keep that record (before 2026-12-25).

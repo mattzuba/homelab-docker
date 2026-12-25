@@ -10,6 +10,7 @@ Read:
   checks N|SHA [--wait MIN]   check results of a PR or commit; exit 0 green, 1 failed,
                               3 still running, 4 no checks
   log N|SHA [--lines N]       the end of each failed job's log
+  reviews                     open PRs, in any repo, that the bot user is asked to review
   survey                      what to know before converting this repo, and what prevents it
 Write (as the bot user):
   new --title T --body-file F [--label L]... [--depends N]...
@@ -20,11 +21,16 @@ Write (as the bot user):
   handback N --body-file F    comment, and return it to the owner as agent/proposed
   comment N --body-file F
   open-pr --title T --body-file F [--issue N] [--branch B]
-                              open a PR for a pushed agent/* branch, or update its text
+                              open a PR for a pushed branch, or update the text of its own
+  review N --commit SHA --file F
+                              post a review of that commit, as advice only. F is JSON:
+                              {"summary": "...", "comments": [{"path": "src/a.py", "line": 12,
+                              "body": "..."}]}; "old": true for a line number in the old file
 Set up (as the provisioner user, which can only create repos and manage those):
   convert [--wait MIN]        put Forgejo in front of this GitHub repo: create it there, wait for
                               the bridge to fill it, then point this checkout at it. Safe to run
-                              again; in another checkout of a converted repo it only does the last
+                              again, and brings an older conversion up to date; in another checkout
+                              of a converted repo it only does the last
   unconvert                   point this checkout back at GitHub and archive the Forgejo repo
   actions on|off              turn Forgejo Actions on or off for this repo
 
@@ -59,7 +65,13 @@ ENV_FILES = [os.environ.get("HOMELAB_ENV", ""), os.path.join(ROOT, "homelab.loca
 BRIDGE = "bridge"  # the Forgejo user that syncs default branches
 READY, WORKING, PROPOSED = "agent/ready", "agent/working", "agent/proposed"
 SETTINGS = ("mode", "model", "effort", "kind", "priority")
-AGENT_BRANCH = re.compile(r"agent/[A-Za-z0-9][A-Za-z0-9._-]*")  # what the bridge publishes
+GUARD_HOOK = "hook.no-github-push-by-claude"
+# Git runs this before each push with the remote's name and URL added to it. Claude Code sets
+# CLAUDECODE in its shells; everyone else's pushes go through.
+GUARD = ('guard() { [ -n "$CLAUDECODE" ] && [ -z "$ALLOW_GITHUB_PUSH" ] || return 0; '
+         'case "$1 $2" in "github "*|*github.com*) echo "Claude does not push to GitHub from this '
+         'repo: push the branch to origin and open a PR there. Only if the owner asked for this '
+         'very push, set ALLOW_GITHUB_PUSH=1." >&2; return 1;; esac; }; guard')
 CLOSING_REF = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b:?\s+"
                          r"(?:[\w.-]+/[\w.-]+#\d+|#\d+|GH-\d+|https?://\S+/issues/\d+)", re.I)
 EDIT_GRACE = 3  # seconds between a timeline event and the issue's own updated_at
@@ -116,7 +128,7 @@ class Forgejo:
         return found or die(f"forgejo-{role}-token is not in the keyring. "
                             "See Setup in the forgejo skill.")
 
-    def call(self, method, path, body=None, missing_ok=False):
+    def call(self, method, path, body=None, missing_ok=False, raw=False):
         if method != "GET":
             self.check_writer()
         request = urllib.request.Request(
@@ -127,6 +139,8 @@ class Forgejo:
         try:
             with self.opener.open(request, timeout=30) as response:
                 data = response.read()
+                if raw:
+                    return data.decode(errors="replace")
                 return json.loads(data) if data else {}
         except urllib.error.HTTPError as error:
             if error.code == 404 and missing_ok:
@@ -176,7 +190,7 @@ class Repo:
             host, name = remote_repo()
             if not name:
                 die("No origin remote here; use -R ORG/NAME")
-            if host == "github.com":
+            if host in ("github.com", "ssh.github.com"):
                 die("origin is GitHub: this repo is not converted yet (fj convert; see "
                     "converting.md in the forgejo skill)")
         self.path = f"/repos/{name}"
@@ -375,13 +389,16 @@ def cmd_pr(api, args):
           f"{pull['head']['label']} -> {pull['base']['ref']}, head {pull['head']['sha']}, "
           f"{'mergeable' if pull['mergeable'] else 'NOT mergeable (conflicts?)'}\n\n{quoted(pull['body'])}")
     for review in api.pages(f"{repo.path}/pulls/{args.number}/reviews"):
-        if review["state"] == "PENDING":
+        if review["state"] == "REQUEST_REVIEW":
+            print(f"\n--- review requested from {author(review['user'])}, {review['submitted_at']}")
+        if review["state"] in ("PENDING", "REQUEST_REVIEW"):
             continue
         print(f"\n--- review by {author(review['user'])}: {review['state']}"
               f"{' (stale)' if review['stale'] else ''}, {review['submitted_at']}\n{quoted(review['body'])}")
         for note in api.call("GET",
                              f"{repo.path}/pulls/{args.number}/reviews/{review['id']}/comments") or []:
             print(f"  {note['path']}:{note['position'] or note['original_position']}"
+                  f"{'' if note['position'] else ' (old line)'}"
                   f"{' (resolved)' if note.get('resolver') else ''}\n{quoted(note['body'])}")
     show_comments(repo, args.number)
 
@@ -536,6 +553,11 @@ def cmd_comment(api, args):
     print(f"commented on #{args.number}")
 
 
+def private_on_github():
+    name = github_remote()[1]
+    return bool(name) and github_repo(name)["private"]
+
+
 def check_commits(api, base, branch):
     """The rules the bridge applies when it publishes, checked while they are easy to fix."""
     host = urllib.parse.urlsplit(api.url).hostname or ""
@@ -545,9 +567,10 @@ def check_commits(api, base, branch):
         die(f"{branch} has nothing that origin/{base} does not")
     for sha in shas:
         *emails, message = git("log", "-1", "--format=%ae%x00%ce%x00%B", sha).split("\0", 2)
-        if any(f".{email.rpartition('@')[2].lower()}".endswith(f".{domain}") for email in emails):
-            die(f"commit {sha[:10]} has an email on the Forgejo server's domain; the bridge "
-                "would refuse it")
+        if any(f".{email.rpartition('@')[2].lower()}".endswith(f".{domain}") for email in emails) \
+                and not private_on_github():
+            die(f"commit {sha[:10]} has an email on the Forgejo server's domain, which would "
+                "become public; the bridge would refuse it")
         found = CLOSING_REF.search(message)
         if found:
             die(f"commit {sha[:10]} says \"{found.group()}\", which could close an unrelated "
@@ -557,8 +580,8 @@ def check_commits(api, base, branch):
 def cmd_open_pr(api, args):
     repo = Repo(api, args.repo)
     branch = args.branch or git("branch", "--show-current")
-    if not AGENT_BRANCH.fullmatch(branch):
-        die(f"{branch or 'this'} is not an agent/<name> branch; the bridge publishes nothing else")
+    if branch in ("", repo.base):
+        die(f"a PR needs a branch of its own, not {branch or 'a detached HEAD'}")
     git("fetch", "--quiet", "origin", repo.base)
     pushed = git("ls-remote", "origin", f"refs/heads/{branch}").split()
     if not pushed or pushed[0] != git("rev-parse", branch):
@@ -569,6 +592,9 @@ def cmd_open_pr(api, args):
         body += f"\n\nCloses #{args.issue}"
     existing = [p for p in api.pages(f"{repo.path}/pulls?state=open")
                 if p["head"]["ref"] == branch and p["head"]["repo"]["full_name"] == repo.name]
+    if existing and existing[0]["user"]["login"] != api.whoami()["login"]:
+        die(f"#{existing[0]['number']} is already open for {branch}, by "
+            f"{author(existing[0]['user'])}; its text is theirs to change")
     if existing:
         pull = api.call("PATCH", f"{repo.path}/pulls/{existing[0]['number']}",
                         {"title": args.title, "body": body})
@@ -576,6 +602,89 @@ def cmd_open_pr(api, args):
         pull = api.call("POST", f"{repo.path}/pulls",
                         {"title": args.title, "body": body, "head": branch, "base": repo.base})
     print(f"{'updated' if existing else 'opened'} #{pull['number']} {pull['html_url']}")
+
+
+# --- reviewing a PR --------------------------------------------------------
+
+def cmd_reviews(api, args):
+    """Across every repo the bot can see, so the owner can ask for them from any session."""
+    query = "type=pulls&state=open&review_requested=true"
+    found = [p for p in api.pages(f"/repos/issues/search?{query}")
+             if not args.repo or p["repository"]["full_name"].lower() == args.repo.lower()]
+    for pull in found:
+        print(f"{pull['repository']['full_name']} {line(pull)}\n    {pull['html_url']} "
+              f"by {author(pull['user'])}")
+    if not found:
+        print(f"No open PR asks for a review by {api.whoami()['login']}.")
+
+
+def diff_lines(diff):
+    """The (path, line, is_old) of every line that a diff shows, which is where comments can go."""
+    found, old_path, new_path, old, new, old_left, new_left = set(), None, None, 0, 0, 0, 0
+    for each in diff.split("\n"):
+        if old_left > 0 or new_left > 0:
+            if each[:1] in (" ", "-"):
+                found.add((old_path, old, True))
+                old, old_left = old + 1, old_left - 1
+            if each[:1] in (" ", "+"):
+                found.add((new_path, new, False))
+                new, new_left = new + 1, new_left - 1
+            continue
+        path = re.match(r'(---|\+\+\+) "?[ab]/(.*?)"?\t?$', each)
+        hunk = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", each)
+        if path and path.group(1) == "---":
+            old_path = path.group(2)
+        elif path:
+            new_path = path.group(2)
+        elif each.startswith("diff --git "):
+            old_path = new_path = None
+        elif hunk:
+            old, new = int(hunk.group(1)), int(hunk.group(3))
+            old_left, new_left = int(hunk.group(2) or 1), int(hunk.group(4) or 1)
+            # A renamed file's comments all go to its new name; a deleted one has only the old.
+            old_path = new_path or old_path
+    return found
+
+
+def cmd_review(api, args):
+    repo = Repo(api, args.repo)
+    try:
+        review = json.loads(body_from(args.file))
+        summary = review["summary"].strip()
+        notes = [(n["path"], int(n["line"]), bool(n.get("old")), n["body"].strip())
+                 for n in review.get("comments", [])]
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        die(f"{args.file} is not a review as fj --help describes it: {error!r}")
+    if not summary:
+        die("the review has no summary")
+    pull = api.call("GET", f"{repo.path}/pulls/{args.number}", missing_ok=True) \
+        or die(f"{repo.name} has no PR #{args.number}")
+    if pull["state"] != "open":
+        die(f"#{args.number} is closed", 1)
+    head = pull["head"]["sha"]
+    if len(args.commit) < 7 or not head.startswith(args.commit):
+        die(f"#{args.number} is at {head} now, not {args.commit}; review what was pushed since", 1)
+    shown = diff_lines(api.call("GET", f"{repo.path}/pulls/{args.number}.diff", raw=True))
+    comments, elsewhere = [], []
+    for path, number, is_old, text in notes:
+        if (path, number, is_old) in shown:
+            comments.append({"path": path, "body": text, "old_position": number if is_old else 0,
+                             "new_position": 0 if is_old else number})
+        else:
+            elsewhere.append(f"**`{path}:{number}`** {text}")
+    if elsewhere:
+        summary += "\n\nOn lines outside the diff:\n\n" + "\n\n".join(elsewhere)
+    # Always COMMENT: approving, or holding a PR up, is for the owner.
+    api.call("POST", f"{repo.path}/pulls/{args.number}/reviews",
+             {"event": "COMMENT", "commit_id": head, "body": summary, "comments": comments})
+    # Forgejo only does this for a review that approves or rejects. Now it can be requested again.
+    me = api.whoami()["login"]
+    if me in [user["login"] for user in pull.get("requested_reviewers") or []]:
+        api.call("DELETE", f"{repo.path}/pulls/{args.number}/requested_reviewers", {"reviewers": [me]})
+    if WORKING in labels(pull):
+        repo.add_labels(args.number, [PROPOSED])
+    print(f"reviewed #{args.number} at {head[:10]}: {len(comments)} comments on lines, "
+          f"{len(elsewhere)} in the summary\n{pull['html_url']}")
 
 
 # --- converting a repo -----------------------------------------------------
@@ -647,11 +756,6 @@ def obstacles(info, remote):
         found.append("submodules have relative URLs, which would point at Forgejo")
     if remote == "origin" and "github" in git("remote").split():
         found.append("there is already another remote called github: rename or remove it")
-    if has_branch(base) and git("rev-parse", "--verify", "--quiet", f"{remote}/{base}", check=False):
-        ahead = git("rev-list", "--count", f"{remote}/{base}..{base}")
-        if ahead != "0":
-            found.append(f"{base} has {ahead} commits that are not on GitHub: push them there, or "
-                         "move them to an agent/* branch. Afterwards nobody can push them")
     return found
 
 
@@ -732,7 +836,9 @@ def cmd_survey(_args):
     if any(github_requires_signatures(name, b) for b in (info["default_branch"], "agent/x")):
         print("                  REQUIRES SIGNED COMMITS, which agents don't make")
     if remote == "github":
-        print(f"already converted: origin is {host}/{remote_repo()[1]}")
+        print(f"already converted: origin is {host}/{remote_repo()[1]}"
+              + ("" if push_settings_ok(info["default_branch"]) else
+                 "\n                  its push settings are out of date: run fj convert again"))
         return
     found = obstacles(info, remote)
     print("prevents converting" if found else
@@ -821,6 +927,31 @@ def set_upstream(remote, base):
         git("branch", f"--set-upstream-to={remote}/{base}", base)
 
 
+def guarded():
+    return git("config", "--local", f"{GUARD_HOOK}.command", check=False) == GUARD
+
+
+def push_settings_ok(base):
+    return (guarded() and git("config", "--local", f"branch.{base}.pushRemote", check=False) == "github"
+            and git("remote", "get-url", "--push", "github", check=False) != "no_push")
+
+
+def set_pushes(base):
+    """The owner may push to GitHub as before, the default branch with a plain git push. Claude
+    may not; that's a guard against mistakes, not a wall."""
+    if push_settings_ok(base):
+        return
+    if git("remote", "get-url", "--push", "github") == "no_push":
+        git("config", "--unset-all", "remote.github.pushurl")
+    git("config", "--local", f"branch.{base}.pushRemote", "github")
+    git("config", "--local", "--replace-all", f"{GUARD_HOOK}.event", "pre-push")
+    git("config", "--local", "--replace-all", f"{GUARD_HOOK}.command", GUARD)
+    print(f"pushes    {base} goes to GitHub with a plain git push, other branches where you say")
+    if GUARD_HOOK.partition(".")[2] not in git("hook", "list", "pre-push", check=False):
+        print("          WARNING: this git has no hooks in its config (too old?), so nothing stops "
+              "Claude from pushing to GitHub by mistake")
+
+
 def cmd_convert(args):
     os.chdir(git("rev-parse", "--show-toplevel"))
     remote, name = github_remote()
@@ -844,12 +975,12 @@ def cmd_convert(args):
         if done.returncode:
             die(f"git can't read {url}: {done.stderr.strip()[-300:]}\nThis checkout is unchanged.", 1)
         git("remote", "rename", "origin", "github")
-        git("remote", "set-url", "--push", "github", "no_push")
         git("remote", "add", "origin", url)
         git("fetch", "--quiet", "origin")
         set_upstream("origin", base)
         subprocess.run(["gh", "repo", "set-default", info["full_name"]], capture_output=True)
-        print(f"remotes   origin is {url}; github is read-only")
+        print(f"remotes   origin is {url}; github is {name}")
+    set_pushes(base)
     print("done      " + ("Actions are on" if api.call("GET", path)["has_actions"] else
                           "Actions are off, so PRs can be promoted without checks"))
 
@@ -880,7 +1011,10 @@ def cmd_unconvert(args):
             print(f"          branches that exist only there: {', '.join(left)}")
     git("remote", "remove", "origin")
     git("remote", "rename", "github", "origin")
-    git("config", "--unset-all", "remote.origin.pushurl", check=False)
+    if git("remote", "get-url", "--push", "origin") == "no_push":
+        git("config", "--unset-all", "remote.origin.pushurl")
+    git("config", "--local", "--unset-all", f"branch.{info['default_branch']}.pushRemote", check=False)
+    git("config", "--local", "--remove-section", GUARD_HOOK, check=False)
     git("fetch", "--quiet", "origin")
     set_upstream("origin", info["default_branch"])
     print(f"remotes   origin is {git('remote', 'get-url', 'origin')}")
@@ -942,6 +1076,9 @@ def main():
     command("pr", cmd_pr, number)
     command("checks", cmd_checks, arg("ref"), arg("--wait", type=float, default=0))
     command("log", cmd_log, arg("ref"), arg("--lines", type=int, default=80))
+    command("reviews", cmd_reviews)
+    command("review", cmd_review, number, arg("--commit", required=True),
+            arg("--file", required=True))
     command("survey", cmd_survey)
     command("convert", cmd_convert, arg("--wait", type=float, default=12))
     command("unconvert", cmd_unconvert)

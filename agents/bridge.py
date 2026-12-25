@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Keep Forgejo copies of GitHub repos current, and publish agent branches as GitHub PRs.
+"""Keep Forgejo copies of GitHub repos current, and publish Forgejo PRs as GitHub PRs.
 
-Forgejo's default branch is only ever fast-forwarded from GitHub, and only branches named
-agent/* are ever pushed to GitHub. Neither push is ever forced; an agent/* branch is deleted, on
-both sides, once its GitHub PR has merged. This is the only part of the agent workflow that holds
-GitHub tokens.
+Forgejo's default branch is only ever fast-forwarded from GitHub, and never pushed to it. Other
+branches go to GitHub when their PR is promoted. No push is ever forced. Once the GitHub PR has
+merged, its branch is deleted on both sides: on GitHub only if the bridge created it there, in
+Forgejo unless it is protected. This is the only part of the workflow that holds GitHub tokens.
 
 Each pass also handles the promote/* labels: promote/ready and promote/draft publish a Forgejo PR
 when a user in PROMOTE_USERS added them, and promote/open is closed out when its GitHub PR ends.
@@ -41,7 +41,6 @@ USER_AGENT = "homelab-agents-bridge"  # Cloudflare refuses urllib's default
 FAILURES_BEFORE_ALERT = 3  # for errors that may pass on their own
 TOKEN_WARNING_DAYS = 14
 GIT_TIMEOUT = 1800
-AGENT_BRANCH = re.compile(r"agent/[A-Za-z0-9][A-Za-z0-9._-]*")
 AGENT = "claude-bot"
 FOOTER = "This change was written by an AI agent and reviewed by a person before it was opened."
 PROMOTE_USERS = {name.lower() for name in re.split(r"[\s,]+", os.environ.get("PROMOTE_USERS", ""))
@@ -155,6 +154,7 @@ class Repo:
         self.name = name
         self.full_name = f"{account.org}/{name}"
         self.github_name = f"{account.owner}/{name}"
+        self.private = False  # on GitHub; default_branch() finds out
         self.path = os.path.join(STATE_DIR, "repos", account.org, f"{name}.git")
         self.urls = {
             "forgejo": f"{setting('FORGEJO_URL').rstrip('/')}/{self.full_name}.git",
@@ -198,8 +198,13 @@ class Repo:
         out = self.git("ls-remote", self.urls[side], f"refs/heads/{branch}").stdout.split()
         return out[0] if out else None
 
+    @staticmethod
+    def ref(kind, branch):
+        # Without slashes, or a leftover "fix" would be in the way of a later "fix/typo".
+        return f"refs/{kind}/{urllib.parse.quote(branch, safe='')}"
+
     def fetch(self, side, branch):
-        ref = f"refs/{side}/{branch}"
+        ref = self.ref(side, branch)
         self.git("fetch", "--quiet", "--no-tags", self.urls[side], f"+refs/heads/{branch}:{ref}")
         return self.git("rev-parse", ref).stdout.strip()
 
@@ -210,9 +215,27 @@ class Repo:
         # No "+" and no --force: anything but a fast-forward is refused by the other end.
         self.git("push", "--quiet", self.urls[side], f"{commit}:refs/heads/{branch}")
 
+    def publish(self, commit, branch):
+        """Push a branch that is new on GitHub, or the bridge's own, and record that it is."""
+        # Before and after, so it's known whose branch it is even if this stops halfway.
+        self.git("update-ref", self.ref("publishing", branch), commit)
+        self.push("github", commit, branch)
+        self.git("update-ref", self.ref("published", branch), commit)
+
+    def is_own(self, branch, commit):
+        """Whether the bridge put this commit on this GitHub branch. Someone else may have deleted
+        the branch since and made their own by that name, so the name alone doesn't say it."""
+        return commit in self.git("for-each-ref", "--format=%(objectname)",
+                                  self.ref("publishing", branch),
+                                  self.ref("published", branch)).stdout.split()
+
+    def forget(self, branch):
+        for kind in ("publishing", "published"):
+            self.git("update-ref", "-d", self.ref(kind, branch))
+
     def delete_branch(self, side, branch, commit):
-        """Delete an agent branch, but only if it is still at this commit."""
-        if AGENT_BRANCH.fullmatch(branch) and self.remote_head(side, branch) == commit:
+        """Delete a branch, but only if it is still at this commit."""
+        if self.remote_head(side, branch) == commit:
             self.git("push", "--quiet", f"--force-with-lease=refs/heads/{branch}:{commit}",
                      self.urls[side], f":refs/heads/{branch}")
 
@@ -222,6 +245,7 @@ def default_branch(repo):
     if found is None:
         raise Refused(f"{repo.github_name} is not on GitHub, or the {repo.account.name} token "
                       "cannot see it")
+    repo.private = found["private"]
     return found["default_branch"]
 
 
@@ -387,7 +411,7 @@ def private_domain():
 
 
 def check_commits(repo, commits):
-    """Refuse commits that must not become public. Returns whether an agent wrote any of them."""
+    """Refuse commits that must not go to GitHub. Returns whether an agent wrote any of them."""
     domain, by_agent = private_domain(), False
     for sha in commits:
         author, *emails, message = repo.git(
@@ -396,7 +420,7 @@ def check_commits(repo, commits):
         if found:
             raise Refused(f"commit {sha[:10]} says \"{found.group()}\", which could close an "
                           "unrelated GitHub issue; reword it")
-        for email in emails:
+        for email in [] if repo.private else emails:
             if f".{email.rpartition('@')[2].lower()}".endswith(f".{domain}"):
                 raise Refused(f"the author or committer email of commit {sha[:10]} is on this "
                               "server's own domain, which would become public; change it")
@@ -413,8 +437,11 @@ def check_promotable(repo, pull, base, no_checks_ok):
         raise Refused("the Forgejo PR is not open")
     if (pull["head"].get("repo") or {}).get("full_name", "").lower() != repo.full_name.lower():
         raise Refused("the Forgejo PR comes from another repo")
-    if not AGENT_BRANCH.fullmatch(branch):
-        raise Refused(f"{branch} is not an agent/<name> branch")
+    if branch.startswith("refs/"):
+        raise Refused("the Forgejo PR has no branch (it was made by pushing to refs/for/); push one "
+                      "and open a PR from it")
+    if branch == base:
+        raise Refused(f"{branch} is the default branch; it is only synced from GitHub")
     if pull["base"]["ref"] != base:
         raise Refused(f"the Forgejo PR targets {pull['base']['ref']}, not {base}")
 
@@ -463,6 +490,11 @@ def promote(repo, base, number, draft=False, dry_run=False, no_checks_ok=False, 
     branch, commit, by_agent, checked = check_promotable(repo, pull, base, no_checks_ok)
 
     published = repo.remote_head("github", branch)
+    existing = github_pull(repo, branch, base, "open")
+    own = not published or repo.is_own(branch, published)
+    if not own and not existing:
+        raise Refused(f"GitHub already has a branch called {branch}, with no open PR into {base}. "
+                      "Use another name, or open the PR on GitHub")
     if published and published != commit:
         if not repo.is_ancestor(repo.fetch("github", branch), commit):
             raise Refused(f"GitHub's {branch} has commits this branch does not; not overwriting it")
@@ -474,10 +506,11 @@ def promote(repo, base, number, draft=False, dry_run=False, no_checks_ok=False, 
         return
     if label:
         check_label(repo, pull, label)  # the checks above take a while; it may have been removed
-    if published != commit:
+    if own:
+        repo.publish(commit, branch)
+    elif published != commit:
         repo.push("github", commit, branch)
 
-    existing = github_pull(repo, branch, base, "open")
     opened = existing or repo.account.github(
         f"/repos/{repo.github_name}/pulls", "POST",
         {"title": title, "body": body, "head": branch, "base": base, "draft": draft})
@@ -537,11 +570,16 @@ def finish(repo, base, number):
         text = (f"Merged on GitHub, but not with the same commits as here, so this stays open: {url}")
     else:
         text = f"Merged on GitHub: {url}"
-        repo.delete_branch("github", branch, commit)
+        if repo.is_own(branch, commit):
+            repo.delete_branch("github", branch, commit)
         if pull["state"] == "open":
             forgejo(f"/repos/{repo.full_name}/pulls/{number}", "PATCH", {"state": "closed"})
         close_issues(repo, pull)
-        repo.delete_branch("forgejo", branch, commit)
+        kept = forgejo(f"/repos/{repo.full_name}/branches/{urllib.parse.quote(branch, safe='')}",
+                       missing_ok=True)
+        if kept and not kept["protected"]:
+            repo.delete_branch("forgejo", branch, commit)
+        repo.forget(branch)
     comment(repo, number, text)
     # Last, because it is what stops the next pass from doing this again.
     set_label(repo, number, f"promote/{outcome}")
