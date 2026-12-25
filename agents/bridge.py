@@ -215,16 +215,23 @@ class Repo:
         # No "+" and no --force: anything but a fast-forward is refused by the other end.
         self.git("push", "--quiet", self.urls[side], f"{commit}:refs/heads/{branch}")
 
-    def publish(self, commit, branch, is_new):
-        """Push a branch to GitHub, and remember it if this created it there."""
+    def publish(self, commit, branch):
+        """Push a branch that is new on GitHub, or the bridge's own, and record that it is."""
+        # Before and after, so it's known whose branch it is even if this stops halfway.
+        self.git("update-ref", self.ref("publishing", branch), commit)
         self.push("github", commit, branch)
-        if is_new:
-            self.git("update-ref", self.ref("created", branch), commit)
+        self.git("update-ref", self.ref("published", branch), commit)
 
-    def created(self, branch):
-        """Whether the bridge created this branch on GitHub."""
-        ref = self.ref("created", branch)
-        return bool(self.git("for-each-ref", "--format=%(refname)", ref).stdout.strip())
+    def is_own(self, branch, commit):
+        """Whether the bridge put this commit on this GitHub branch. Someone else may have deleted
+        the branch since and made their own by that name, so the name alone doesn't say it."""
+        return commit in self.git("for-each-ref", "--format=%(objectname)",
+                                  self.ref("publishing", branch),
+                                  self.ref("published", branch)).stdout.split()
+
+    def forget(self, branch):
+        for kind in ("publishing", "published"):
+            self.git("update-ref", "-d", self.ref(kind, branch))
 
     def delete_branch(self, side, branch, commit):
         """Delete a branch, but only if it is still at this commit."""
@@ -430,6 +437,9 @@ def check_promotable(repo, pull, base, no_checks_ok):
         raise Refused("the Forgejo PR is not open")
     if (pull["head"].get("repo") or {}).get("full_name", "").lower() != repo.full_name.lower():
         raise Refused("the Forgejo PR comes from another repo")
+    if branch.startswith("refs/"):
+        raise Refused("the Forgejo PR has no branch (it was made by pushing to refs/for/); push one "
+                      "and open a PR from it")
     if branch == base:
         raise Refused(f"{branch} is the default branch; it is only synced from GitHub")
     if pull["base"]["ref"] != base:
@@ -481,7 +491,8 @@ def promote(repo, base, number, draft=False, dry_run=False, no_checks_ok=False, 
 
     published = repo.remote_head("github", branch)
     existing = github_pull(repo, branch, base, "open")
-    if published and not existing and not repo.created(branch):
+    own = not published or repo.is_own(branch, published)
+    if not own and not existing:
         raise Refused(f"GitHub already has a branch called {branch}, with no open PR into {base}. "
                       "Use another name, or open the PR on GitHub")
     if published and published != commit:
@@ -495,8 +506,10 @@ def promote(repo, base, number, draft=False, dry_run=False, no_checks_ok=False, 
         return
     if label:
         check_label(repo, pull, label)  # the checks above take a while; it may have been removed
-    if published != commit:
-        repo.publish(commit, branch, is_new=not published)
+    if own:
+        repo.publish(commit, branch)
+    elif published != commit:
+        repo.push("github", commit, branch)
 
     opened = existing or repo.account.github(
         f"/repos/{repo.github_name}/pulls", "POST",
@@ -557,7 +570,7 @@ def finish(repo, base, number):
         text = (f"Merged on GitHub, but not with the same commits as here, so this stays open: {url}")
     else:
         text = f"Merged on GitHub: {url}"
-        if repo.created(branch):
+        if repo.is_own(branch, commit):
             repo.delete_branch("github", branch, commit)
         if pull["state"] == "open":
             forgejo(f"/repos/{repo.full_name}/pulls/{number}", "PATCH", {"state": "closed"})
@@ -566,7 +579,7 @@ def finish(repo, base, number):
                        missing_ok=True)
         if kept and not kept["protected"]:
             repo.delete_branch("forgejo", branch, commit)
-        repo.git("update-ref", "-d", repo.ref("created", branch))
+        repo.forget(branch)
     comment(repo, number, text)
     # Last, because it is what stops the next pass from doing this again.
     set_label(repo, number, f"promote/{outcome}")

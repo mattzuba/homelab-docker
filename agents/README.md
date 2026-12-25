@@ -84,4 +84,4 @@ The `forgejo` skill needs tokens of `claude-bot` and `provisioner`, and a link i
 * You can always push to GitHub yourself, the default branch included. The bridge brings that to Forgejo on its next pass.
 * The line "written by an AI agent" is added to the GitHub PR when a commit's author is `claude-bot` or a commit has a `Co-Authored-By: Claude` line.
 * After a `git pull` that changes `bridge.py`, run `docker compose restart bridge`.
-* The `bridge-state` volume holds only clones, which alerts were sent, and which GitHub branches the bridge created. It can be deleted and is rebuilt on the next sync. Only the GitHub branches of PRs that were open at that time then have to be deleted by hand.
+* The `bridge-state` volume holds only clones, which alerts were sent, and which GitHub branches the bridge created. It can be deleted and is rebuilt on the next sync. Only do that while no Forgejo PR is `promote/open`: the bridge would no longer know that their GitHub branches are its own, and leaves those for you to delete. The same goes for updating from a version that didn't keep that record (before 2026-12-25).
