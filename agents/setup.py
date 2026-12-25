@@ -3,11 +3,10 @@
 
 Run it from a workstation as a Forgejo site admin or org owner, not on the agents VM:
 
-  setup.py org ORG              create the org, its bot teams and the labels
-      --prune                   delete org labels that are not in labels.json
-  setup.py repo ORG/NAME [...]  create the repo and protect its default branch
-      --default-branch BRANCH   the GitHub repo's default branch (default: main)
-      --no-actions              leave Forgejo Actions off (until there is a runner)
+  setup.py org ORG   create the org, its bot teams and the labels
+      --prune        delete org labels that are not in labels.json
+
+Repos are added with `fj convert` from the forgejo skill, which needs no admin.
 
 The bot users must exist first (see README). Settings come from the environment, else from
 homelab.local.env (FORGEJO_URL) and the desktop keyring (key forgejo-token):
@@ -22,19 +21,28 @@ import re
 import subprocess
 import sys
 import urllib.error
-import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BRIDGE = "bridge"
 AGENT = "claude-bot"
-# Neither team administers anything. Only branch protection separates them.
-TEAMS = {"bridge": BRIDGE, "agents": AGENT}
+PROVISIONER = "provisioner"
 UNITS = {
     "repo.code": "write",
     "repo.issues": "write",
     "repo.pulls": "write",
     "repo.actions": "read",
+}
+# Neither of these teams administers anything. Only branch protection separates them.
+WORKERS = {"permission": "write", "includes_all_repositories": True,
+           "can_create_org_repo": False, "units_map": UNITS}
+# Whoever creates a repo becomes its admin, so this one gets nothing else from its team.
+CREATORS = {"permission": "read", "includes_all_repositories": False,
+            "can_create_org_repo": True, "units_map": {"repo.code": "read"}}
+TEAMS = {
+    "bridge": (BRIDGE, WORKERS),
+    "agents": (AGENT, WORKERS),
+    "provisioners": (PROVISIONER, CREATORS),
 }
 
 
@@ -97,7 +105,7 @@ class Forgejo:
 
 
 def setup_org(api, org, prune=False):
-    for user in TEAMS.values():
+    for user, _ in TEAMS.values():
         if api.call("GET", f"/users/{user}", missing_ok=True) is None:
             sys.exit(f"User {user} does not exist yet; create the bot users first (see README)")
 
@@ -106,15 +114,18 @@ def setup_org(api, org, prune=False):
         print(f"created org {org}")
 
     teams = {team["name"]: team for team in api.pages(f"/orgs/{org}/teams")}
-    for name, user in TEAMS.items():
-        wanted = {"name": name, "permission": "write", "includes_all_repositories": True,
-                  "can_create_org_repo": False, "units_map": UNITS}
+    for name, (user, rights) in TEAMS.items():
+        wanted = {"name": name, **rights}
         if name in teams:
             team = api.call("PATCH", f"/teams/{teams[name]['id']}", wanted)
         else:
             team = api.call("POST", f"/orgs/{org}/teams", wanted)
             print(f"created team {org}/{name}")
         api.call("PUT", f"/teams/{team['id']}/members/{user}")
+    # Repos that someone else created; its own it manages already.
+    for repo in api.pages(f"/orgs/{org}/repos"):
+        api.call("PUT", f"/repos/{repo['full_name']}/collaborators/{PROVISIONER}",
+                 {"permission": "admin"})
 
     with open(os.path.join(HERE, "labels.json"), encoding="utf-8") as handle:
         wanted_labels = json.load(handle)
@@ -141,35 +152,6 @@ def setup_org(api, org, prune=False):
               f"{', '.join(extra)}")
 
 
-def setup_repo(api, full_name, branch, actions):
-    org, _, name = full_name.partition("/")
-    if not name or "/" in name:
-        sys.exit(f"{full_name}: expected ORG/NAME")
-    if api.call("GET", f"/repos/{full_name}", missing_ok=True) is None:
-        # Empty on purpose: the bridge's first sync fills it from GitHub.
-        api.call("POST", f"/orgs/{org}/repos",
-                 {"name": name, "private": True, "auto_init": False, "default_branch": branch})
-        print(f"created {full_name}")
-    api.call("PATCH", f"/repos/{full_name}", {"has_actions": actions})
-
-    rule = {
-        "enable_push": True,
-        "enable_push_whitelist": True,
-        "push_whitelist_usernames": [BRIDGE],
-        # An empty list means nobody merges in Forgejo; merges happen on GitHub.
-        "enable_merge_whitelist": True,
-        "merge_whitelist_usernames": [],
-        "apply_to_admins": True,
-    }
-    path = f"/repos/{full_name}/branch_protections"
-    quoted = urllib.parse.quote(branch, safe="")
-    if api.call("GET", f"{path}/{quoted}", missing_ok=True) is None:
-        api.call("POST", path, {"rule_name": branch, **rule})
-    else:
-        api.call("PATCH", f"{path}/{quoted}", rule)
-    print(f"{full_name}: {branch} is protected, Actions {'on' if actions else 'off'}")
-
-
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -177,17 +159,9 @@ def main():
     org = commands.add_parser("org")
     org.add_argument("org")
     org.add_argument("--prune", action="store_true")
-    repo = commands.add_parser("repo")
-    repo.add_argument("repos", nargs="+", metavar="ORG/NAME")
-    repo.add_argument("--default-branch", default="main")
-    repo.add_argument("--no-actions", action="store_true")
     args = parser.parse_args()
     api = Forgejo()
-    if args.command == "org":
-        setup_org(api, args.org, args.prune)
-    else:
-        for full_name in args.repos:
-            setup_repo(api, full_name, args.default_branch, not args.no_actions)
+    setup_org(api, args.org, args.prune)
 
 
 if __name__ == "__main__":

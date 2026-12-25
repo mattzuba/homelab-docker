@@ -16,25 +16,25 @@ The stack is one `python:3` container running `bridge.py` (standard library plus
 ## Prereqs
 
 * A Forgejo server (see `../forgejo`), 15 or later
-* A fine-grained GitHub token per account, limited to the repos to sync: **Contents**, **Pull requests** and **Workflows** read/write (GitHub refuses a branch that changes `.github/workflows` without the last one)
+* A fine-grained GitHub token per account, for the repos to sync ("All repositories" if new ones should need no change to the token): **Contents**, **Pull requests** and **Workflows** read/write (GitHub refuses a branch that changes `.github/workflows` without the last one)
 * An ntfy server and a token that can write to the topic
 
 ## Instructions
 
 ### Forgejo
 
-1. On the Forgejo host, create the two bot users. The random passwords are never used:
+1. On the Forgejo host, create the three bot users. The random passwords are never used:
    ```sh
-   for u in bridge claude-bot; do
+   for u in bridge claude-bot provisioner; do
      sudo docker compose exec forgejo forgejo admin user create --username $u \
        --email $u@noreply.your.tld --random-password --must-change-password=false >/dev/null
    done
    ```
 2. In Forgejo, as an admin, create an access token (Settings > Applications) with the scopes `write:organization`, `write:repository`, `write:issue` and `read:user`. On your workstation, store it with `.claude/lib/hl-secret set forgejo-token` and set `FORGEJO_URL` in `homelab.local.env`. Clear it again after use (`hl-secret clear forgejo-token`): Claude has its own, and shouldn't be able to act as an admin
 3. Create the org with its teams and labels: `./setup.py org ORG`
-4. Create each repo: `./setup.py repo ORG/NAME`. Add `--default-branch master` if that is what GitHub uses, and `--no-actions` until Forgejo has a runner. With Actions on, a PR without any checks can't be promoted by label; with Actions off it can. The whole procedure for an existing GitHub repo is in [converting.md](../.claude/skills/forgejo/converting.md)
+4. Add repos with `fj convert` from the [forgejo skill](../.claude/skills/forgejo/converting.md), run in a checkout of the GitHub repo. It works from any repo and needs no admin
 
-Both commands can be run again at any time, for example after editing `labels.json`. `./setup.py org ORG --prune` also deletes labels that are no longer in it, which takes them off every issue and PR.
+`setup.py` can be run again at any time, for example after editing `labels.json`. It also lets `provisioner` manage repos in the org that someone else created. `./setup.py org ORG --prune` deletes labels that are no longer in the file, which takes them off every issue and PR.
 
 ### Bridge
 
@@ -60,7 +60,7 @@ docker compose exec bridge python /app/bridge.py promote ORG/NAME 12
 
 ### Workstation
 
-The `forgejo` skill needs a token of `claude-bot` and a link in `~/.claude/skills`: see Setup in [SKILL.md](../.claude/skills/forgejo/SKILL.md). Pointing an existing checkout at Forgejo is step 3 of [converting.md](../.claude/skills/forgejo/converting.md).
+The `forgejo` skill needs tokens of `claude-bot` and `provisioner`, and a link in `~/.claude/skills`: see Setup in [SKILL.md](../.claude/skills/forgejo/SKILL.md).
 
 ## Notifications
 
